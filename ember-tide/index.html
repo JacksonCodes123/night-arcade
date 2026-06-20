@@ -1,0 +1,1506 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EMBER &amp; TIDE</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; background: #0a0608; overflow: hidden;
+    font-family: 'Trebuchet MS', 'Segoe UI', sans-serif;
+    -webkit-user-select: none; user-select: none;
+  }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; background: #0a0608; image-rendering: pixelated; box-shadow: 0 0 80px rgba(0,0,0,0.9) inset; }
+  #hint { position: fixed; bottom: 8px; left: 0; right: 0; text-align: center; color: #6b5a52; font-size: 12px; pointer-events: none; letter-spacing: 1px; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game"></canvas></div>
+<div id="hint">M: mute &nbsp;•&nbsp; R: restart level &nbsp;•&nbsp; Esc: menu</div>
+<script>
+"use strict";
+(function(){
+
+// ---------------------------------------------------------------------------
+// Canvas setup
+// ---------------------------------------------------------------------------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const VW = 1280, VH = 720; // virtual resolution
+canvas.width = VW; canvas.height = VH;
+
+function fitCanvas(){
+  const w = window.innerWidth, h = window.innerHeight;
+  const scale = Math.min(w / VW, h / VH);
+  canvas.style.width = (VW * scale) + 'px';
+  canvas.style.height = (VH * scale) + 'px';
+}
+window.addEventListener('resize', fitCanvas);
+fitCanvas();
+
+// ---------------------------------------------------------------------------
+// Audio (procedural WebAudio)
+// ---------------------------------------------------------------------------
+const Audio = (function(){
+  let actx = null, master = null, muted = false, droneNodes = null;
+  function ensure(){
+    if(actx) return;
+    try {
+      actx = new (window.AudioContext || window.webkitAudioContext)();
+      master = actx.createGain();
+      master.gain.value = 0.5;
+      master.connect(actx.destination);
+    } catch(e){ actx = null; }
+  }
+  function resume(){ ensure(); if(actx && actx.state === 'suspended') actx.resume(); }
+  function tone(freq, dur, type, vol, slideTo, delay){
+    if(!actx || muted) return;
+    const t0 = actx.currentTime + (delay||0);
+    const o = actx.createOscillator();
+    const g = actx.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(freq, t0);
+    if(slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(1,slideTo), t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(vol||0.2, t0 + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(master);
+    o.start(t0); o.stop(t0 + dur + 0.05);
+  }
+  function noise(dur, vol, filterFreq, slideTo){
+    if(!actx || muted) return;
+    const t0 = actx.currentTime;
+    const len = Math.floor(actx.sampleRate * dur);
+    const buf = actx.createBuffer(1, len, actx.sampleRate);
+    const d = buf.getChannelData(0);
+    for(let i=0;i<len;i++) d[i] = Math.random()*2-1;
+    const src = actx.createBufferSource(); src.buffer = buf;
+    const filt = actx.createBiquadFilter(); filt.type = 'lowpass';
+    filt.frequency.setValueAtTime(filterFreq||1000, t0);
+    if(slideTo) filt.frequency.exponentialRampToValueAtTime(slideTo, t0+dur);
+    const g = actx.createGain();
+    g.gain.setValueAtTime(vol||0.2, t0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0+dur);
+    src.connect(filt); filt.connect(g); g.connect(master);
+    src.start(t0); src.stop(t0+dur+0.05);
+  }
+  const SFX = {
+    jump(){ tone(330, 0.18, 'square', 0.18, 620); },
+    land(){ noise(0.08, 0.12, 600); },
+    lever(){ tone(180, 0.08, 'square', 0.2); tone(300, 0.12, 'square', 0.15, 380, 0.06); },
+    button(){ tone(420, 0.06, 'triangle', 0.18); },
+    door(){ tone(120, 0.4, 'sawtooth', 0.12, 220); noise(0.4, 0.06, 400, 1200); },
+    gemFire(){ tone(700, 0.12, 'triangle', 0.2, 1100); tone(1100, 0.1, 'sine', 0.12, 0, 0.08); },
+    gemWater(){ tone(900, 0.12, 'sine', 0.2, 1400); tone(1400, 0.1, 'triangle', 0.12, 0, 0.08); },
+    sizzle(){ noise(0.5, 0.25, 3000, 200); tone(200, 0.4, 'sawtooth', 0.1, 60); },
+    splash(){ noise(0.4, 0.22, 2000, 400); tone(400, 0.2, 'sine', 0.1, 120); },
+    complete(){ const n=[523,659,784,1047]; n.forEach((f,i)=>tone(f,0.4,'triangle',0.2,0,i*0.12)); },
+    push(){ noise(0.06, 0.08, 300); }
+  };
+  function startDrone(){
+    ensure(); if(!actx || droneNodes) return;
+    const g = actx.createGain(); g.gain.value = 0.0; g.connect(master);
+    g.gain.linearRampToValueAtTime(0.08, actx.currentTime + 2);
+    const o1 = actx.createOscillator(); o1.type='sine'; o1.frequency.value=55;
+    const o2 = actx.createOscillator(); o2.type='sine'; o2.frequency.value=82.5;
+    const lfo = actx.createOscillator(); lfo.type='sine'; lfo.frequency.value=0.12;
+    const lfog = actx.createGain(); lfog.gain.value=10;
+    lfo.connect(lfog); lfog.connect(o2.frequency);
+    const filt = actx.createBiquadFilter(); filt.type='lowpass'; filt.frequency.value=300;
+    o1.connect(filt); o2.connect(filt); filt.connect(g);
+    o1.start(); o2.start(); lfo.start();
+    droneNodes = {g,o1,o2,lfo};
+  }
+  function setMuted(m){ muted = m; if(master) master.gain.value = m ? 0 : 0.5; }
+  function toggleMute(){ setMuted(!muted); return muted; }
+  return { resume, SFX, startDrone, toggleMute, isMuted: ()=>muted };
+})();
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+const keys = {};
+const justPressed = {};
+window.addEventListener('keydown', e=>{
+  const k = e.key.length===1 ? e.key.toLowerCase() : e.key;
+  if(!keys[k]) justPressed[k] = true;
+  keys[k] = true;
+  if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+  Audio.resume();
+});
+window.addEventListener('keyup', e=>{
+  const k = e.key.length===1 ? e.key.toLowerCase() : e.key;
+  keys[k] = false;
+});
+function consume(k){ if(justPressed[k]){ justPressed[k]=false; return true; } return false; }
+
+let paused = false;
+window.addEventListener('blur', ()=>{ paused = true; });
+window.addEventListener('focus', ()=>{ paused = false; });
+
+// ---------------------------------------------------------------------------
+// Utility
+// ---------------------------------------------------------------------------
+function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+function lerp(a,b,t){ return a+(b-a)*t; }
+function rectsOverlap(a,b){ return a.x < b.x+b.w && a.x+a.w > b.x && a.y < b.y+b.h && a.y+a.h > b.y; }
+const TILE = 48;
+
+// ---------------------------------------------------------------------------
+// Particle system
+// ---------------------------------------------------------------------------
+const particles = [];
+function spawnParticle(p){ particles.push(p); }
+function updateParticles(dt){
+  for(let i=particles.length-1;i>=0;i--){
+    const p = particles[i];
+    p.life -= dt;
+    if(p.life <= 0){ particles.splice(i,1); continue; }
+    p.vy += (p.g||0) * dt;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vx *= (p.drag!==undefined?p.drag:1);
+  }
+}
+function drawParticles(){
+  for(const p of particles){
+    const a = clamp(p.life / p.maxLife, 0, 1);
+    ctx.globalAlpha = a * (p.alpha||1);
+    ctx.fillStyle = p.color;
+    const s = p.size * (p.shrink ? a : 1);
+    if(p.round){
+      ctx.beginPath(); ctx.arc(p.x, p.y, s*0.5, 0, Math.PI*2); ctx.fill();
+    } else {
+      ctx.fillRect(p.x - s*0.5, p.y - s*0.5, s, s);
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+function emberTrail(x,y){
+  spawnParticle({x:x+(Math.random()-0.5)*14,y:y,vx:(Math.random()-0.5)*20,vy:-30-Math.random()*40,
+    g:0, life:0.5+Math.random()*0.4, maxLife:0.9, size:3+Math.random()*4, round:true, shrink:true,
+    color: Math.random()<0.5?'#ffb347':'#ff5722'});
+}
+function waterTrail(x,y){
+  spawnParticle({x:x+(Math.random()-0.5)*14,y:y+6,vx:(Math.random()-0.5)*30,vy:40+Math.random()*30,
+    g:300, life:0.4+Math.random()*0.3, maxLife:0.7, size:3+Math.random()*3, round:true, shrink:true,
+    color: Math.random()<0.5?'#7fdbff':'#2196f3', drag:0.95});
+}
+function steamBurst(x,y){
+  for(let i=0;i<18;i++){
+    spawnParticle({x:x+(Math.random()-0.5)*20,y:y,vx:(Math.random()-0.5)*40,vy:-40-Math.random()*60,
+      g:-10, life:0.8+Math.random()*0.6, maxLife:1.4, size:6+Math.random()*8, round:true, shrink:true,
+      color:'rgba(220,220,230,0.8)', alpha:0.6});
+  }
+}
+function deathBurst(x,y,color){
+  for(let i=0;i<28;i++){
+    const a = Math.random()*Math.PI*2, sp = 60+Math.random()*220;
+    spawnParticle({x:x,y:y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp - 60,
+      g:400, life:0.5+Math.random()*0.6, maxLife:1.1, size:4+Math.random()*5, round:true, shrink:true,
+      color:color, drag:0.96});
+  }
+}
+function gemBurst(x,y,color){
+  for(let i=0;i<16;i++){
+    const a = Math.random()*Math.PI*2, sp = 40+Math.random()*160;
+    spawnParticle({x:x,y:y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp,
+      g:200, life:0.4+Math.random()*0.4, maxLife:0.8, size:3+Math.random()*4, round:true, shrink:true,
+      color:color, drag:0.95});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Sprite drawing (hand-drawn vector characters, animated)
+// ---------------------------------------------------------------------------
+// Each character is drawn in a local coordinate space ~ 36 wide x 48 tall,
+// origin at feet center. We draw with layered shapes + flicker/wobble.
+
+function drawEmber(g, x, y, facing, state, frame, t){
+  // x,y = feet center (bottom-center)
+  g.save();
+  g.translate(x, y);
+  if(facing < 0) g.scale(-1,1);
+
+  const flick = Math.sin(t*12)*0.5 + Math.sin(t*7+1)*0.3;
+  let bob = 0, legPhase = 0, armSwing = 0;
+  if(state==='run'){ bob = Math.abs(Math.sin(frame/6*Math.PI*2))*3; legPhase = frame; armSwing = Math.sin(frame/6*Math.PI*2)*6; }
+  else if(state==='idle'){ bob = Math.sin(t*3)*1.5; }
+  else if(state==='jump'){ bob = -2; }
+  else if(state==='fall'){ bob = 1; }
+
+  const cy = -bob;
+
+  // glow halo
+  const grd = g.createRadialGradient(0, cy-22, 2, 0, cy-22, 38);
+  grd.addColorStop(0, 'rgba(255,150,40,0.5)');
+  grd.addColorStop(1, 'rgba(255,80,0,0)');
+  g.fillStyle = grd;
+  g.beginPath(); g.arc(0, cy-22, 38, 0, Math.PI*2); g.fill();
+
+  // legs
+  g.fillStyle = '#c1340a';
+  let lShift = 0, rShift = 0, lLift = 0, rLift = 0;
+  if(state==='run'){
+    lShift = Math.sin(legPhase/6*Math.PI*2)*7;
+    rShift = -lShift;
+    lLift = Math.max(0, Math.sin(legPhase/6*Math.PI*2))*4;
+    rLift = Math.max(0, -Math.sin(legPhase/6*Math.PI*2))*4;
+  } else if(state==='jump'){ lShift=-3; rShift=4; }
+  else if(state==='fall'){ lShift=3; rShift=-2; }
+  g.fillRect(-9+lShift, cy-13, 7, 13-lLift);
+  g.fillRect(3+rShift, cy-13, 7, 13-rLift);
+  // feet
+  g.fillStyle = '#8c1f00';
+  g.fillRect(-10+lShift, cy-3-lLift, 9, 3);
+  g.fillRect(2+rShift, cy-3-rLift, 9, 3);
+
+  // body (flame-shaped)
+  g.fillStyle = '#ff5722';
+  g.beginPath();
+  g.moveTo(-11, cy-12);
+  g.quadraticCurveTo(-13, cy-30, -4+flick, cy-40);
+  g.quadraticCurveTo(0, cy-46-Math.abs(flick), 4-flick, cy-40);
+  g.quadraticCurveTo(13, cy-30, 11, cy-12);
+  g.closePath(); g.fill();
+  // inner flame body
+  g.fillStyle = '#ff8a33';
+  g.beginPath();
+  g.moveTo(-7, cy-14);
+  g.quadraticCurveTo(-8, cy-28, -2+flick*0.6, cy-36);
+  g.quadraticCurveTo(0, cy-40, 2-flick*0.6, cy-36);
+  g.quadraticCurveTo(8, cy-28, 7, cy-14);
+  g.closePath(); g.fill();
+  // core glow
+  g.fillStyle = '#ffd24d';
+  g.beginPath(); g.ellipse(0, cy-24, 4, 8, 0, 0, Math.PI*2); g.fill();
+
+  // arms
+  g.strokeStyle = '#ff5722'; g.lineWidth = 5; g.lineCap='round';
+  g.beginPath();
+  g.moveTo(-9, cy-26); g.lineTo(-13-armSwing*0.4, cy-18 + (state==='jump'?-8:0));
+  g.moveTo(9, cy-26); g.lineTo(13+armSwing*0.4, cy-18 + (state==='jump'?-8:0));
+  g.stroke();
+
+  // head
+  g.fillStyle = '#ff7043';
+  g.beginPath(); g.arc(0, cy-34, 9, 0, Math.PI*2); g.fill();
+  // face
+  g.fillStyle = '#3a0a00';
+  g.fillRect(-5, cy-37, 3, 4); // left eye
+  g.fillRect(2, cy-37, 3, 4);  // right eye
+  // eye glow
+  g.fillStyle = '#ffe680';
+  g.fillRect(-4, cy-36, 1, 2);
+  g.fillRect(3, cy-36, 1, 2);
+  // mouth
+  g.strokeStyle = '#3a0a00'; g.lineWidth = 1.5;
+  g.beginPath(); g.arc(0, cy-30, 3, 0.1*Math.PI, 0.9*Math.PI); g.stroke();
+  // little flame tuft on head
+  g.fillStyle = '#ffd24d';
+  g.beginPath();
+  g.moveTo(-3, cy-42); g.quadraticCurveTo(0+flick, cy-50-Math.abs(flick)*2, 3, cy-42);
+  g.closePath(); g.fill();
+
+  g.restore();
+}
+
+function drawTide(g, x, y, facing, state, frame, t){
+  g.save();
+  g.translate(x, y);
+  if(facing < 0) g.scale(-1,1);
+
+  const wob = Math.sin(t*5)*0.6 + Math.sin(t*3.3+1)*0.4;
+  let bob = 0, legPhase = 0, armSwing = 0;
+  if(state==='run'){ bob = Math.abs(Math.sin(frame/6*Math.PI*2))*3; legPhase = frame; armSwing = Math.sin(frame/6*Math.PI*2)*6; }
+  else if(state==='idle'){ bob = Math.sin(t*2.6+0.5)*1.5; }
+  else if(state==='jump'){ bob = -2; }
+  else if(state==='fall'){ bob = 1; }
+  const cy = -bob;
+
+  // glow halo
+  const grd = g.createRadialGradient(0, cy-22, 2, 0, cy-22, 38);
+  grd.addColorStop(0, 'rgba(70,180,255,0.5)');
+  grd.addColorStop(1, 'rgba(20,120,255,0)');
+  g.fillStyle = grd;
+  g.beginPath(); g.arc(0, cy-22, 38, 0, Math.PI*2); g.fill();
+
+  // legs
+  g.fillStyle = '#1565c0';
+  let lShift = 0, rShift = 0, lLift = 0, rLift = 0;
+  if(state==='run'){
+    lShift = Math.sin(legPhase/6*Math.PI*2)*7;
+    rShift = -lShift;
+    lLift = Math.max(0, Math.sin(legPhase/6*Math.PI*2))*4;
+    rLift = Math.max(0, -Math.sin(legPhase/6*Math.PI*2))*4;
+  } else if(state==='jump'){ lShift=-3; rShift=4; }
+  else if(state==='fall'){ lShift=3; rShift=-2; }
+  g.fillRect(-9+lShift, cy-13, 7, 13-lLift);
+  g.fillRect(3+rShift, cy-13, 7, 13-rLift);
+  g.fillStyle = '#0d47a1';
+  g.fillRect(-10+lShift, cy-3-lLift, 9, 3);
+  g.fillRect(2+rShift, cy-3-rLift, 9, 3);
+
+  // body (water-drop shape, wobbling)
+  g.fillStyle = '#2196f3';
+  g.beginPath();
+  g.moveTo(-11+wob, cy-12);
+  g.quadraticCurveTo(-13, cy-32, -3, cy-42+wob);
+  g.quadraticCurveTo(0, cy-45, 3, cy-42-wob);
+  g.quadraticCurveTo(13, cy-32, 11-wob, cy-12);
+  g.closePath(); g.fill();
+  // inner
+  g.fillStyle = '#42a5f5';
+  g.beginPath();
+  g.moveTo(-7, cy-14);
+  g.quadraticCurveTo(-8, cy-30, -2, cy-38);
+  g.quadraticCurveTo(0, cy-41, 2, cy-38);
+  g.quadraticCurveTo(8, cy-30, 7, cy-14);
+  g.closePath(); g.fill();
+  // shimmer highlight
+  g.fillStyle = 'rgba(200,240,255,0.7)';
+  g.beginPath(); g.ellipse(-3, cy-28, 2.5, 6, -0.2, 0, Math.PI*2); g.fill();
+
+  // arms
+  g.strokeStyle = '#2196f3'; g.lineWidth = 5; g.lineCap='round';
+  g.beginPath();
+  g.moveTo(-9, cy-26); g.lineTo(-13-armSwing*0.4, cy-18 + (state==='jump'?-8:0));
+  g.moveTo(9, cy-26); g.lineTo(13+armSwing*0.4, cy-18 + (state==='jump'?-8:0));
+  g.stroke();
+
+  // head
+  g.fillStyle = '#64b5f6';
+  g.beginPath(); g.arc(0, cy-34, 9, 0, Math.PI*2); g.fill();
+  g.fillStyle = '#04243f';
+  g.fillRect(-5, cy-37, 3, 4);
+  g.fillRect(2, cy-37, 3, 4);
+  g.fillStyle = '#cfeeff';
+  g.fillRect(-4, cy-36, 1, 2);
+  g.fillRect(3, cy-36, 1, 2);
+  g.strokeStyle = '#04243f'; g.lineWidth = 1.5;
+  g.beginPath(); g.arc(0, cy-30, 3, 0.1*Math.PI, 0.9*Math.PI); g.stroke();
+  // water droplet crown
+  g.fillStyle = '#bbdefb';
+  g.beginPath();
+  g.moveTo(-3, cy-42); g.quadraticCurveTo(0+wob, cy-48, 3, cy-42);
+  g.closePath(); g.fill();
+
+  g.restore();
+}
+
+// ---------------------------------------------------------------------------
+// Player entity
+// ---------------------------------------------------------------------------
+function makePlayer(type, x, y, controls){
+  return {
+    type, // 'ember' or 'tide'
+    x, y, w: 24, h: 44,
+    vx:0, vy:0,
+    spawnX:x, spawnY:y,
+    facing:1, onGround:false,
+    coyote:0, jumpBuffer:0, jumpHeld:false,
+    animState:'idle', animFrame:0, animTimer:0,
+    controls, dead:false, atDoor:false,
+    trailTimer:0
+  };
+}
+
+const MOVE_ACC = 1800, MAX_SPEED = 260, FRICTION = 1700, AIR_ACC = 1100;
+const GRAVITY = 2200, JUMP_VEL = -740, JUMP_CUT = 0.45;
+const COYOTE = 0.09, JUMP_BUF = 0.1;
+
+// ---------------------------------------------------------------------------
+// Level data
+// Grid characters:
+//  '#' stone, '.' empty, 'E' ember spawn, 'T' tide spawn
+//  'L' lava (deadly to tide), 'W' water (deadly to ember), 'P' poison (both)
+//  'A' ember door, 'B' tide door
+//  'r' fire gem (ember), 'b' water gem (tide)
+//  '=' moving platform start node (paired w/ trigger via objects)
+// Special objects (buttons, levers, doors, crates, platforms) defined per level.
+// ---------------------------------------------------------------------------
+
+const LEVELS = [
+  // --- LEVEL 1: intro to elements + one cooperative button ---
+  {
+    name: "The Awakening",
+    grid: [
+      "############################",
+      "#..........................#",
+      "#..........................#",
+      "#....r................b....#",
+      "#...####............####...#",
+      "#..........................#",
+      "#.......E........T.........#",
+      "#####........#........######",
+      "#...#........#........#....#",
+      "#...#..WWWW..#..LLLL..#....#",
+      "#####B###############bA#####",
+      "############################",
+    ],
+    buttons: [
+      // button held to open the gate to the doors area; needs one player to hold
+      { x: 13*TILE, y: 7*TILE - 12, w: TILE, h: 12, target: 'gate1', color:'#ffd24d' }
+    ],
+    gates: [
+      // a vertical gate blocking the descent corridor at column 13, rows 8-9
+      { id:'gate1', x: 13*TILE+16, y: 8*TILE, w: 16, h: 2*TILE, open:false }
+    ],
+    crates: [],
+    platforms: [],
+    levers: [],
+    help: "Stand on the gold button to open the gate for your partner. Ember walks on lava, Tide on water. Swap the favor, then reach your doors!"
+  },
+
+  // --- LEVEL 2: pushable crate + lever-held platform ---
+  {
+    name: "Crossing Currents",
+    grid: [
+      "############################",
+      "#..........................#",
+      "#..r....................b..#",
+      "#.####................####.#",
+      "#..........................#",
+      "#....E..............T......#",
+      "#..#####..........#####....#",
+      "#.........................##",
+      "#..........................#",
+      "#..LLLLLL......WWWWWW.......#",
+      "#######..####..######......#",
+      "#.....#..#..#..#....#..bAB##",
+      "#.....#..#..#..#....####...#",
+      "############################",
+    ],
+    buttons: [
+      { x: 5*TILE, y: 8*TILE - 12, w: TILE, h: 12, target:'plat1', color:'#7fdbff' }
+    ],
+    gates: [],
+    crates: [
+      { x: 20*TILE, y: 7*TILE - 36, w: 36, h: 36 }
+    ],
+    platforms: [
+      // platform that rises when button held, to let tide reach upper-right
+      { id:'plat1', x: 21*TILE, y: 9*TILE, w: 2*TILE, h: 16, baseY: 9*TILE, openY: 6*TILE, open:false, speed:140, cy:9*TILE }
+    ],
+    levers: [],
+    help: "Push the crate to build a step. One holds the button to raise the platform while the other climbs."
+  },
+
+  // --- LEVEL 3: full cooperation chain — levers, gates, platform ---
+  {
+    name: "Sanctum of Twins",
+    grid: [
+      "############################",
+      "#..........................#",
+      "#..r..................b....#",
+      "#.###................###...#",
+      "#............PP.............#",
+      "#....E.....######.....T.....#",
+      "#..####...........####.....#",
+      "#.........................##",
+      "#..WWWW.........LLLL........#",
+      "#######.........######......#",
+      "#.....#.........#....#......#",
+      "#.....#..LLLL...#.WWWW.bAB.##",
+      "#.....####################.#",
+      "############################",
+    ],
+    buttons: [
+      { x: 4*TILE, y: 7*TILE - 12, w: TILE, h: 12, target:'gate3a', color:'#ffd24d' },
+      { x: 22*TILE, y: 7*TILE - 12, w: TILE, h: 12, target:'gate3b', color:'#7fdbff' }
+    ],
+    gates: [
+      { id:'gate3a', x: 22*TILE+16, y: 8*TILE, w:16, h: 4*TILE, open:false },
+      { id:'gate3b', x: 5*TILE+16, y: 9*TILE, w:16, h: 3*TILE, open:false }
+    ],
+    crates: [
+      { x: 11*TILE, y: 4*TILE - 36, w:36, h:36 }
+    ],
+    platforms: [
+      { id:'movP', x: 12*TILE, y: 7*TILE, w: 2*TILE, h:16, x1:12*TILE, x2:8*TILE, mode:'h', open:false, speed:120, cx:12*TILE, target:'lever1' }
+    ],
+    levers: [
+      { x: 17*TILE, y: 7*TILE - 30, w: 18, h: 30, target:'lever1', on:false }
+    ],
+    help: "Twin sanctums: each must open the other's gate. Pull the lever to swing the bridge. Beware green poison — it spares no one."
+  }
+];
+
+// ---------------------------------------------------------------------------
+// Game state
+// ---------------------------------------------------------------------------
+const GS = { START:0, PLAYING:1, COMPLETE:2 };
+let state = GS.START;
+let levelIndex = 0;
+let level = null;
+let ember = null, tide = null;
+let solids = [];      // {x,y,w,h}
+let hazards = [];     // {x,y,w,h,kind}
+let gems = [];        // {x,y,collected,type}
+let cam = { x:0, y:0, scale:1, shakeT:0, shakeMag:0 };
+let levelTime = 0;
+let levelScore = 0;
+let totalScore = 0;
+let completeTimer = 0;
+let unlocked = 1;
+let helpTimer = 0;
+let steamSpots = []; // positions where fire meets water (for ambient steam)
+
+// torches placed procedurally on walls
+let torches = [];
+
+function parseLevel(idx){
+  level = LEVELS[idx];
+  const grid = level.grid;
+  solids = []; hazards = []; gems = []; torches = []; steamSpots = [];
+  particles.length = 0;
+  let emberSpawn = null, tideSpawn = null;
+  let emberDoor = null, tideDoor = null;
+
+  for(let r=0;r<grid.length;r++){
+    for(let c=0;c<grid[r].length;c++){
+      const ch = grid[r][c];
+      const x = c*TILE, y = r*TILE;
+      if(ch==='#'){ solids.push({x,y,w:TILE,h:TILE});
+        // chance for torch on a wall facing open space (above is empty)
+        if(r>0 && grid[r-1][c]==='.' && Math.random()<0.18){
+          torches.push({x:x+TILE/2, y:y-2, t:Math.random()*10});
+        }
+      }
+      else if(ch==='L') hazards.push({x,y,w:TILE,h:TILE,kind:'lava'});
+      else if(ch==='W') hazards.push({x,y,w:TILE,h:TILE,kind:'water'});
+      else if(ch==='P') hazards.push({x,y,w:TILE,h:TILE,kind:'poison'});
+      else if(ch==='E') emberSpawn={x:x+TILE/2, y:y+TILE};
+      else if(ch==='T') tideSpawn={x:x+TILE/2, y:y+TILE};
+      else if(ch==='A') emberDoor={x,y};
+      else if(ch==='B') tideDoor={x,y};
+      else if(ch==='r') gems.push({x:x+TILE/2, y:y+TILE/2, type:'fire', collected:false, t:Math.random()*6});
+      else if(ch==='b') gems.push({x:x+TILE/2, y:y+TILE/2, type:'water', collected:false, t:Math.random()*6});
+    }
+  }
+  // defensive guard: a missing spawn/door marker would otherwise white-screen the game
+  const _missing = [];
+  if(!emberSpawn) _missing.push("Ember spawn 'E'");
+  if(!tideSpawn)  _missing.push("Tide spawn 'T'");
+  if(!emberDoor)  _missing.push("Ember door 'A'");
+  if(!tideDoor)   _missing.push("Tide door 'B'");
+  if(_missing.length){
+    const msg = "Level "+idx+" ('"+(level.name||"?")+"') is missing required marker(s): "+_missing.join(", ");
+    console.error(msg);
+    throw new Error(msg);
+  }
+
+  // doors
+  level._emberDoor = { x: emberDoor.x, y: emberDoor.y - TILE, w: TILE, h: 2*TILE };
+  level._tideDoor = { x: tideDoor.x, y: tideDoor.y - TILE, w: TILE, h: 2*TILE };
+
+  // clone mutable objects so retrying resets them
+  level._buttons = (level.buttons||[]).map(b=>({...b, pressed:false}));
+  level._gates = (level.gates||[]).map(g=>({...g, open:false, cur:0}));
+  level._crates = (level.crates||[]).map(c=>({...c, vx:0, vy:0, ox:c.x, oy:c.y}));
+  level._platforms = (level.platforms||[]).map(p=>({...p, open:false,
+    cy: p.baseY!==undefined?p.baseY:p.y, cx: p.cx!==undefined?p.cx:p.x }));
+  level._levers = (level.levers||[]).map(l=>({...l, on:false}));
+
+  // reset crate positions
+  for(const c of level._crates){ c.x=c.ox; c.y=c.oy; }
+
+  ember = makePlayer('ember', emberSpawn.x, emberSpawn.y, { left:'a', right:'d', jump:'w' });
+  tide = makePlayer('tide', tideSpawn.x, tideSpawn.y, { left:'ArrowLeft', right:'ArrowRight', jump:'ArrowUp' });
+  ember.h = 44; tide.h = 44;
+
+  // grid bounds
+  level._cols = grid[0].length; level._rows = grid.length;
+  level._w = level._cols*TILE; level._h = level._rows*TILE;
+
+  levelTime = 0; levelScore = 0;
+  helpTimer = 6;
+  cam.shakeT = 0;
+}
+
+function startLevel(idx){
+  levelIndex = idx; parseLevel(idx); state = GS.PLAYING;
+}
+
+// ---------------------------------------------------------------------------
+// Collision helpers
+// ---------------------------------------------------------------------------
+function collideAxis(ent, dx, dy, extraSolids){
+  // returns collision flags. ent has x,y (feet-center bottom), w,h
+  // Convert to AABB top-left
+  const box = { x: ent.x - ent.w/2, y: ent.y - ent.h, w: ent.w, h: ent.h };
+  let landed=false, ceiling=false, wall=false;
+  // horizontal
+  box.x += dx;
+  for(const s of allSolids(extraSolids)){
+    if(rectsOverlap(box, s)){
+      if(dx>0){ box.x = s.x - box.w; wall=true; }
+      else if(dx<0){ box.x = s.x + s.w; wall=true; }
+      ent.vx = 0;
+    }
+  }
+  // vertical
+  box.y += dy;
+  for(const s of allSolids(extraSolids)){
+    if(rectsOverlap(box, s)){
+      if(dy>0){ box.y = s.y - box.h; landed=true; }
+      else if(dy<0){ box.y = s.y + s.h; ceiling=true; }
+      ent.vy = 0;
+    }
+  }
+  ent.x = box.x + ent.w/2;
+  ent.y = box.y + ent.h;
+  return {landed, ceiling, wall, box};
+}
+
+let _cachedSolids = null;
+function allSolids(extra){
+  // solids + closed gates + crates + platforms (treated as solid tops)
+  const arr = solids.slice();
+  for(const g of level._gates){ if(g.cur < 1){
+    const o = (1 - g.cur) * g.h;
+    arr.push({x:g.x, y:g.y + (g.h-o), w:g.w, h:o});
+  }}
+  for(const c of level._crates){ arr.push({x:c.x, y:c.y, w:c.w, h:c.h}); }
+  for(const p of level._platforms){ arr.push({x:p.cx!==undefined?p.cx:p.x, y:p.cy!==undefined?p.cy:p.y, w:p.w, h:p.h}); }
+  if(extra) for(const e of extra) arr.push(e);
+  return arr;
+}
+
+function entBox(ent){ return { x: ent.x - ent.w/2, y: ent.y - ent.h, w: ent.w, h: ent.h }; }
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+function updatePlayer(p, dt, otherSolids){
+  if(p.dead || p.atDoor) return;
+  const c = p.controls;
+  let move = 0;
+  if(keys[c.left]) move -= 1;
+  if(keys[c.right]) move += 1;
+
+  const acc = p.onGround ? MOVE_ACC : AIR_ACC;
+  if(move !== 0){
+    p.vx += move * acc * dt;
+    p.facing = move>0 ? 1 : -1;
+    p.vx = clamp(p.vx, -MAX_SPEED, MAX_SPEED);
+  } else if(p.onGround){
+    const f = FRICTION * dt;
+    if(Math.abs(p.vx) <= f) p.vx = 0; else p.vx -= Math.sign(p.vx)*f;
+  }
+
+  // gravity
+  p.vy += GRAVITY * dt;
+  if(p.vy > 1400) p.vy = 1400;
+
+  // coyote + buffer
+  if(p.onGround) p.coyote = COYOTE; else p.coyote -= dt;
+  if(consume(c.jump)) p.jumpBuffer = JUMP_BUF; else p.jumpBuffer -= dt;
+
+  if(p.jumpBuffer > 0 && p.coyote > 0){
+    p.vy = JUMP_VEL; p.jumpBuffer = 0; p.coyote = 0; p.jumpHeld = true; p.onGround=false;
+    Audio.SFX.jump();
+  }
+  // variable jump height
+  if(!keys[c.jump] && p.jumpHeld && p.vy < 0){ p.vy *= JUMP_CUT; p.jumpHeld=false; }
+  if(p.vy >= 0) p.jumpHeld = false;
+
+  // move + collide
+  const wasGround = p.onGround;
+  const rx = collideAxis(p, p.vx*dt, 0, otherSolids);
+  const ry = collideAxis(p, 0, p.vy*dt, otherSolids);
+  p.onGround = ry.landed;
+  if(p.onGround && !wasGround && p.vy===0 && Math.abs(ry.box.y)>=0){
+    // landing handled by vy zero; play land softly if was falling fast
+  }
+  if(ry.landed && !wasGround) { /* could play land */ }
+
+  // push crates
+  for(const crate of level._crates){
+    const pb = entBox(p);
+    if(rectsOverlap(pb, crate)){
+      // resolve: if mostly horizontal overlap, push
+      const overlapX = Math.min(pb.x+pb.w, crate.x+crate.w) - Math.max(pb.x, crate.x);
+      const overlapY = Math.min(pb.y+pb.h, crate.y+crate.h) - Math.max(pb.y, crate.y);
+      if(overlapX < overlapY){
+        // horizontal push only when grounded-ish and pushing toward it
+        if(Math.abs(p.vx) > 5 && p.onGround){
+          const dir = (pb.x + pb.w/2) < (crate.x + crate.w/2) ? 1 : -1;
+          if(Math.sign(p.vx)===dir){
+            const newX = crate.x + dir*Math.abs(p.vx)*dt;
+            if(crateCanMove(crate, newX)){
+              crate.x = newX;
+              if(Math.random()<0.2) Audio.SFX.push();
+            }
+            // re-position player against crate
+            if(dir>0) p.x = crate.x - p.w/2 - 0.1;
+            else p.x = crate.x + crate.w + p.w/2 + 0.1;
+            p.vx = 0;
+          }
+        }
+      }
+    }
+  }
+
+  // animation state
+  if(!p.onGround){ p.animState = p.vy < 0 ? 'jump':'fall'; }
+  else if(Math.abs(p.vx) > 20){ p.animState='run'; }
+  else p.animState='idle';
+
+  if(p.animState==='run'){
+    p.animTimer += dt * (Math.abs(p.vx)/MAX_SPEED) * 14;
+    if(p.animTimer >= 1){ p.animTimer=0; p.animFrame=(p.animFrame+1)%6; }
+  } else p.animFrame = 0;
+
+  // trail particles
+  p.trailTimer -= dt;
+  if(p.trailTimer<=0){
+    p.trailTimer = 0.06;
+    if(p.type==='ember') emberTrail(p.x, p.y - p.h*0.6);
+    else waterTrail(p.x, p.y - p.h*0.6);
+  }
+
+  // hazards
+  const pb = entBox(p);
+  pb.y += 4; pb.h -= 8; pb.x += 4; pb.w -= 8; // forgiving hitbox
+  for(const h of hazards){
+    if(rectsOverlap(pb, h)){
+      if(h.kind==='poison') killPlayer(p, 'poison');
+      else if(h.kind==='lava' && p.type==='tide') killPlayer(p, 'lava');
+      else if(h.kind==='water' && p.type==='ember') killPlayer(p, 'water');
+    }
+  }
+
+  // fall out of bounds
+  if(p.y > level._h + 200) killPlayer(p, 'fall');
+
+  // gems
+  for(const gem of gems){
+    if(gem.collected) continue;
+    if((gem.type==='fire' && p.type!=='ember') || (gem.type==='water' && p.type!=='tide')) continue;
+    const dx = gem.x - p.x, dy = gem.y - (p.y - p.h/2);
+    if(dx*dx+dy*dy < 26*26){
+      gem.collected = true; levelScore += 100;
+      if(gem.type==='fire'){ Audio.SFX.gemFire(); gemBurst(gem.x, gem.y, '#ff7043'); }
+      else { Audio.SFX.gemWater(); gemBurst(gem.x, gem.y, '#42a5f5'); }
+    }
+  }
+}
+
+function crateCanMove(crate, newX){
+  const test = {x:newX, y:crate.y, w:crate.w, h:crate.h};
+  for(const s of solids){ if(rectsOverlap(test, s)) return false; }
+  for(const g of level._gates){ if(g.cur<1){ const o=(1-g.cur)*g.h; if(rectsOverlap(test,{x:g.x,y:g.y+(g.h-o),w:g.w,h:o})) return false; } }
+  for(const c of level._crates){ if(c!==crate && rectsOverlap(test, c)) return false; }
+  if(newX < TILE || newX + crate.w > level._w - TILE) return false;
+  return true;
+}
+
+function killPlayer(p, cause){
+  if(p.dead) return;
+  p.dead = true;
+  cam.shakeT = 0.4; cam.shakeMag = 14;
+  if(cause==='water' || (cause==='fall' && p.type==='ember' && false)){ }
+  if(p.type==='ember' && cause==='water'){ Audio.SFX.sizzle(); steamBurst(p.x, p.y-20); deathBurst(p.x,p.y-20,'#ff7043'); }
+  else if(p.type==='tide' && cause==='lava'){ Audio.SFX.splash(); steamBurst(p.x, p.y-20); deathBurst(p.x,p.y-20,'#42a5f5'); }
+  else if(cause==='poison'){ Audio.SFX.sizzle(); deathBurst(p.x,p.y-20,'#76ff03'); }
+  else { Audio.SFX.sizzle(); deathBurst(p.x,p.y-20, p.type==='ember'?'#ff7043':'#42a5f5'); }
+  // schedule retry
+  setTimeout(()=>{ if(state===GS.PLAYING) parseLevel(levelIndex); }, 700);
+}
+
+function updateCrates(dt){
+  for(const c of level._crates){
+    // gravity on crate
+    c.vy = (c.vy||0) + GRAVITY*dt;
+    let ny = c.y + c.vy*dt;
+    const test = {x:c.x, y:ny, w:c.w, h:c.h};
+    let landed=false;
+    for(const s of solids){ if(rectsOverlap(test,s)){ if(c.vy>0){ ny = s.y - c.h; landed=true; } c.vy=0; } }
+    for(const o of level._crates){ if(o!==c){ if(rectsOverlap(test,o)){ if(c.vy>0){ ny=o.y-c.h; landed=true; } c.vy=0; } } }
+    for(const g of level._gates){ if(g.cur<1){ const op=(1-g.cur)*g.h; const gb={x:g.x,y:g.y+(g.h-op),w:g.w,h:op}; if(rectsOverlap(test,gb)){ if(c.vy>0){ny=gb.y-c.h; landed=true;} c.vy=0; } } }
+    for(const p of level._platforms){ const pb={x:p.cx,y:p.cy,w:p.w,h:p.h}; if(rectsOverlap(test,pb)){ if(c.vy>0){ny=pb.y-c.h; landed=true;} c.vy=0; } }
+    c.y = ny;
+    // crate hazards: crate disappears? no — crates just sit; but if crate in poison nothing. keep simple.
+  }
+}
+
+function updateMechanisms(dt){
+  // buttons: pressed if any player OR crate overlapping its top
+  for(const b of level._buttons){
+    let pressed=false;
+    for(const p of [ember,tide]){
+      if(p.dead) continue;
+      const pb = entBox(p);
+      if(rectsOverlap(pb, {x:b.x, y:b.y-2, w:b.w, h:b.h+6})) pressed=true;
+    }
+    for(const c of level._crates){
+      if(rectsOverlap(c, {x:b.x, y:b.y-2, w:b.w, h:b.h+6})) pressed=true;
+    }
+    if(pressed && !b.pressed) Audio.SFX.button();
+    b.pressed = pressed;
+  }
+  // levers: toggled by pressing 'use'? Use proximity + action key. Both share E/. ?
+  // We'll toggle a lever if a player overlaps and presses their jump-adjacent action.
+  // Simpler: lever toggles when a player touches it from the side (sticky), driven by standing next to + pressing down.
+  for(const l of level._levers){
+    let near=false;
+    for(const p of [ember,tide]){
+      if(p.dead) continue;
+      const pb=entBox(p);
+      if(rectsOverlap(pb, {x:l.x-10, y:l.y, w:l.w+20, h:l.h})) near=true;
+    }
+    l._near = near;
+    if(near){
+      // toggle on key: ember uses 's' down? We'll let either down key toggle. Use a debounce.
+      if((consume('s') || consume('ArrowDown'))){
+        l.on = !l.on; Audio.SFX.lever();
+      }
+    }
+  }
+
+  // determine target states from buttons + levers
+  const active = {};
+  for(const b of level._buttons){ if(b.pressed) active[b.target]=true; }
+  for(const l of level._levers){ if(l.on) active[l.target]=true; }
+
+  // gates animate open/closed
+  for(const g of level._gates){
+    const want = active[g.id] ? 1 : 0;
+    const prev = g.cur;
+    g.cur = clamp(g.cur + (want - g.cur>0?1:-1)*dt*3, 0, 1);
+    if(want===1 && prev<0.05 && g.cur>0.05) Audio.SFX.door();
+  }
+
+  // platforms move
+  for(const p of level._platforms){
+    const on = active[p.target!==undefined?p.target:p.id] || active[p.id];
+    if(p.mode==='h'){
+      const tx = on ? p.x2 : p.x1;
+      p.cx = approach(p.cx, tx, p.speed*dt);
+    } else {
+      const ty = on ? p.openY : p.baseY;
+      p.cy = approach(p.cy, ty, p.speed*dt);
+    }
+  }
+}
+function approach(cur, target, step){
+  if(cur<target) return Math.min(cur+step, target);
+  if(cur>target) return Math.max(cur-step, target);
+  return cur;
+}
+
+function checkDoors(){
+  // a player is "at door" when overlapping their door
+  const eb = entBox(ember), tb = entBox(tide);
+  ember.atDoor = !ember.dead && rectsOverlap(eb, level._emberDoor) && ember.onGround;
+  tide.atDoor = !tide.dead && rectsOverlap(tb, level._tideDoor) && tide.onGround;
+  if(ember.atDoor && tide.atDoor && state===GS.PLAYING){
+    state = GS.COMPLETE; completeTimer = 0;
+    totalScore += levelScore + Math.max(0, 1000 - Math.floor(levelTime)*10);
+    if(levelIndex+1 > unlocked-1) unlocked = Math.max(unlocked, levelIndex+2);
+    unlocked = Math.min(unlocked, LEVELS.length);
+    Audio.SFX.complete();
+  }
+}
+
+function updateAmbientSteam(dt){
+  // where lava tile is adjacent to water tile -> steam
+  // precompute once per level via steamSpots
+  if(steamSpots._done!==true){
+    steamSpots = []; steamSpots._done=true;
+    for(const a of hazards){ if(a.kind!=='lava') continue;
+      for(const b of hazards){ if(b.kind!=='water') continue;
+        if(Math.abs(a.x-b.x)<=TILE+2 && Math.abs(a.y-b.y)<=TILE+2){
+          steamSpots.push({x:(a.x+b.x)/2+TILE/2, y:Math.min(a.y,b.y)});
+        }
+      }
+    }
+  }
+  for(const s of steamSpots){
+    if(Math.random()<0.4){
+      spawnParticle({x:s.x+(Math.random()-0.5)*30, y:s.y, vx:(Math.random()-0.5)*20, vy:-30-Math.random()*30,
+        g:-12, life:1+Math.random()*0.8, maxLife:1.8, size:8+Math.random()*10, round:true, shrink:true,
+        color:'rgba(210,215,225,0.5)', alpha:0.5});
+    }
+  }
+  // hazard surface bubbles
+  for(const h of hazards){
+    if(Math.random()<0.04){
+      if(h.kind==='lava') spawnParticle({x:h.x+Math.random()*TILE, y:h.y+4, vx:0, vy:-20-Math.random()*30, g:60, life:0.6, maxLife:0.6, size:3+Math.random()*4, round:true, shrink:true, color:'#ff9800'});
+      else if(h.kind==='water') spawnParticle({x:h.x+Math.random()*TILE, y:h.y+4, vx:0, vy:-15, g:40, life:0.5, maxLife:0.5, size:2+Math.random()*3, round:true, shrink:true, color:'#81d4fa'});
+      else if(h.kind==='poison') spawnParticle({x:h.x+Math.random()*TILE, y:h.y+4, vx:0, vy:-18, g:30, life:0.7, maxLife:0.7, size:3+Math.random()*4, round:true, shrink:true, color:'#76ff03', alpha:0.7});
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Camera (frames both players, zoom to fit)
+// ---------------------------------------------------------------------------
+function updateCamera(dt){
+  const minX = Math.min(ember.x, tide.x), maxX = Math.max(ember.x, tide.x);
+  const minY = Math.min(ember.y-ember.h, tide.y-tide.h), maxY = Math.max(ember.y, tide.y);
+  const cx = (minX+maxX)/2, cy = (minY+maxY)/2;
+  const padX = 360, padY = 260;
+  const spanX = (maxX-minX) + padX*2;
+  const spanY = (maxY-minY) + padY*2;
+  let scale = Math.min(VW/spanX, VH/spanY);
+  scale = clamp(scale, 0.62, 1.25);
+
+  cam.scale = lerp(cam.scale, scale, 1 - Math.pow(0.001, dt));
+  let tx = cx - VW/(2*cam.scale);
+  let ty = cy - VH/(2*cam.scale);
+  // clamp to level
+  tx = clamp(tx, 0, Math.max(0, level._w - VW/cam.scale));
+  ty = clamp(ty, 0, Math.max(0, level._h - VH/cam.scale));
+  cam.x = lerp(cam.x, tx, 1 - Math.pow(0.0008, dt));
+  cam.y = lerp(cam.y, ty, 1 - Math.pow(0.0008, dt));
+
+  if(cam.shakeT > 0){ cam.shakeT -= dt; }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+const bgStars = [];
+for(let i=0;i<60;i++) bgStars.push({x:Math.random(), y:Math.random(), s:Math.random()*1.5+0.5, tw:Math.random()*6});
+
+function drawBackground(t){
+  // base gradient sky/cave
+  const g = ctx.createLinearGradient(0,0,0,VH);
+  g.addColorStop(0, '#1a0f14');
+  g.addColorStop(0.5, '#241218');
+  g.addColorStop(1, '#0e0608');
+  ctx.fillStyle = g; ctx.fillRect(0,0,VW,VH);
+
+  // layer 1 (far) — distant pillars, slow parallax
+  ctx.save();
+  const p1x = -cam.x*0.2, p1y = -cam.y*0.15;
+  ctx.translate(p1x, p1y);
+  ctx.fillStyle = 'rgba(40,22,30,0.6)';
+  for(let i=-1;i<10;i++){
+    const px = i*200 - 60;
+    ctx.fillRect(px, 60, 70, VH);
+    ctx.fillStyle = 'rgba(55,30,38,0.5)';
+    ctx.fillRect(px+8, 40, 54, 30);
+    ctx.fillStyle = 'rgba(40,22,30,0.6)';
+  }
+  ctx.restore();
+
+  // layer 2 (mid) — arches with warm glow
+  ctx.save();
+  const p2x = -cam.x*0.45, p2y = -cam.y*0.35;
+  ctx.translate(p2x, p2y);
+  for(let i=-1;i<8;i++){
+    const px = i*300 + 40;
+    const ag = ctx.createLinearGradient(0,80,0,VH);
+    ag.addColorStop(0,'rgba(70,38,40,0.55)');
+    ag.addColorStop(1,'rgba(30,16,20,0.55)');
+    ctx.fillStyle = ag;
+    ctx.fillRect(px, 100, 90, VH);
+    // arch top
+    ctx.beginPath();
+    ctx.moveTo(px-40, 140); ctx.quadraticCurveTo(px+45, 40, px+130, 140);
+    ctx.lineTo(px+90,140); ctx.quadraticCurveTo(px+45,90,px,140); ctx.closePath();
+    ctx.fillStyle='rgba(60,32,36,0.5)'; ctx.fill();
+    // glow orb
+    const og = ctx.createRadialGradient(px+45, 200, 4, px+45, 200, 80);
+    og.addColorStop(0,'rgba(255,120,40,0.18)'); og.addColorStop(1,'rgba(255,80,0,0)');
+    ctx.fillStyle=og; ctx.beginPath(); ctx.arc(px+45,200,80,0,Math.PI*2); ctx.fill();
+  }
+  ctx.restore();
+
+  // floating dust motes
+  ctx.save();
+  for(const s of bgStars){
+    const x = (s.x*VW + cam.x*0.05)%VW;
+    const y = (s.y*VH)%VH;
+    const a = 0.2 + 0.2*Math.sin(t*1.5 + s.tw);
+    ctx.fillStyle = `rgba(255,200,140,${a})`;
+    ctx.fillRect(x, y, s.s, s.s);
+  }
+  ctx.restore();
+}
+
+function roundedRect(g,x,y,w,h,r){
+  g.beginPath();
+  g.moveTo(x+r,y); g.arcTo(x+w,y,x+w,y+h,r); g.arcTo(x+w,y+h,x,y+h,r);
+  g.arcTo(x,y+h,x,y,r); g.arcTo(x,y,x+w,y,r); g.closePath();
+}
+
+function drawTile(s){
+  // stone brick block with bevel
+  ctx.fillStyle = '#3a3037';
+  ctx.fillRect(s.x, s.y, s.w, s.h);
+  // bevel highlight
+  ctx.fillStyle = 'rgba(255,255,255,0.05)';
+  ctx.fillRect(s.x, s.y, s.w, 3);
+  ctx.fillRect(s.x, s.y, 3, s.h);
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.fillRect(s.x, s.y+s.h-3, s.w, 3);
+  ctx.fillRect(s.x+s.w-3, s.y, 3, s.h);
+  // brick lines
+  ctx.strokeStyle = 'rgba(0,0,0,0.25)'; ctx.lineWidth=1;
+  ctx.beginPath();
+  ctx.moveTo(s.x, s.y+s.h/2); ctx.lineTo(s.x+s.w, s.y+s.h/2);
+  ctx.moveTo(s.x+s.w/2, s.y); ctx.lineTo(s.x+s.w/2, s.y+s.h/2);
+  ctx.moveTo(s.x+s.w/4, s.y+s.h/2); ctx.lineTo(s.x+s.w/4, s.y+s.h);
+  ctx.moveTo(s.x+3*s.w/4, s.y+s.h/2); ctx.lineTo(s.x+3*s.w/4, s.y+s.h);
+  ctx.stroke();
+}
+
+function drawHazard(h, t){
+  const x=h.x,y=h.y,w=h.w;
+  const wob = Math.sin(t*3 + x*0.05)*3;
+  if(h.kind==='lava'){
+    const g=ctx.createLinearGradient(0,y,0,y+TILE);
+    g.addColorStop(0,'#ff9100'); g.addColorStop(0.4,'#ff5722'); g.addColorStop(1,'#7a1500');
+    ctx.fillStyle=g; ctx.fillRect(x,y+6,w,TILE-6);
+    // surface
+    ctx.fillStyle='#ffd24d';
+    ctx.beginPath(); ctx.moveTo(x,y+8);
+    for(let i=0;i<=w;i+=8) ctx.lineTo(x+i, y+8 + Math.sin(t*4+(x+i)*0.1)*3);
+    ctx.lineTo(x+w,y+14); ctx.lineTo(x,y+14); ctx.closePath(); ctx.fill();
+    // glow
+    const og=ctx.createRadialGradient(x+w/2,y,2,x+w/2,y,TILE);
+    og.addColorStop(0,'rgba(255,120,40,0.25)'); og.addColorStop(1,'rgba(255,80,0,0)');
+    ctx.fillStyle=og; ctx.fillRect(x-10,y-20,w+20,TILE+20);
+  } else if(h.kind==='water'){
+    const g=ctx.createLinearGradient(0,y,0,y+TILE);
+    g.addColorStop(0,'rgba(100,200,255,0.85)'); g.addColorStop(1,'rgba(13,71,161,0.85)');
+    ctx.fillStyle=g; ctx.fillRect(x,y+6,w,TILE-6);
+    ctx.strokeStyle='rgba(200,240,255,0.6)'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(x,y+8+wob*0.3);
+    for(let i=0;i<=w;i+=8) ctx.lineTo(x+i, y+8 + Math.sin(t*3+(x+i)*0.08)*3);
+    ctx.stroke();
+    // shimmer
+    ctx.fillStyle='rgba(255,255,255,0.15)';
+    ctx.fillRect(x, y+8, w, 4);
+  } else { // poison
+    const g=ctx.createLinearGradient(0,y,0,y+TILE);
+    g.addColorStop(0,'#aeea00'); g.addColorStop(1,'#33691e');
+    ctx.fillStyle=g; ctx.fillRect(x,y+6,w,TILE-6);
+    ctx.strokeStyle='rgba(220,255,140,0.7)'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(x,y+9);
+    for(let i=0;i<=w;i+=8) ctx.lineTo(x+i, y+9 + Math.sin(t*5+(x+i)*0.1)*3);
+    ctx.stroke();
+  }
+}
+
+function drawTorch(tc, t){
+  const x=tc.x, y=tc.y;
+  // bracket
+  ctx.fillStyle='#2a2a2a'; ctx.fillRect(x-3, y-6, 6, 14);
+  ctx.fillStyle='#1a1a1a'; ctx.fillRect(x-5, y+6, 10, 4);
+  // flame
+  const f = Math.sin((t+tc.t)*14)*0.5 + Math.sin((t+tc.t)*9)*0.3;
+  const fg = ctx.createRadialGradient(x, y-16, 2, x, y-12, 22);
+  fg.addColorStop(0,'rgba(255,230,120,0.9)');
+  fg.addColorStop(0.5,'rgba(255,120,30,0.5)');
+  fg.addColorStop(1,'rgba(255,80,0,0)');
+  ctx.fillStyle=fg; ctx.beginPath(); ctx.arc(x, y-12, 22, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle='#ffca28';
+  ctx.beginPath();
+  ctx.moveTo(x-5, y-6);
+  ctx.quadraticCurveTo(x-4+f*2, y-18, x, y-26-Math.abs(f)*4);
+  ctx.quadraticCurveTo(x+4-f*2, y-18, x+5, y-6);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#fff3b0';
+  ctx.beginPath();
+  ctx.moveTo(x-2,y-8); ctx.quadraticCurveTo(x+f, y-16, x, y-20); ctx.quadraticCurveTo(x-f, y-16, x+2, y-8);
+  ctx.closePath(); ctx.fill();
+  if(Math.random()<0.3) spawnParticle({x:x+(Math.random()-0.5)*6, y:y-20, vx:(Math.random()-0.5)*15, vy:-30-Math.random()*30, g:0, life:0.5, maxLife:0.5, size:2+Math.random()*2, round:true, shrink:true, color:'#ffb347'});
+}
+
+function drawGem(gem, t){
+  if(gem.collected) return;
+  const bob = Math.sin((t+gem.t)*3)*5;
+  const x=gem.x, y=gem.y+bob;
+  const col = gem.type==='fire' ? '#ff5722' : '#2196f3';
+  const lite = gem.type==='fire' ? '#ffd24d' : '#bbdefb';
+  // glow
+  const gl = ctx.createRadialGradient(x,y,2,x,y,24);
+  gl.addColorStop(0, gem.type==='fire'?'rgba(255,120,40,0.6)':'rgba(60,160,255,0.6)');
+  gl.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=gl; ctx.beginPath(); ctx.arc(x,y,24,0,Math.PI*2); ctx.fill();
+  ctx.save(); ctx.translate(x,y); ctx.rotate(Math.sin((t+gem.t)*1.5)*0.15);
+  ctx.fillStyle=col;
+  ctx.beginPath();
+  ctx.moveTo(0,-12); ctx.lineTo(9,-2); ctx.lineTo(0,14); ctx.lineTo(-9,-2); ctx.closePath(); ctx.fill();
+  ctx.fillStyle=lite;
+  ctx.beginPath();
+  ctx.moveTo(0,-12); ctx.lineTo(4,-2); ctx.lineTo(0,2); ctx.lineTo(-4,-2); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle='rgba(255,255,255,0.5)'; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(-9,-2); ctx.lineTo(9,-2); ctx.stroke();
+  ctx.restore();
+}
+
+function drawDoor(door, type, t){
+  const x=door.x, y=door.y, w=door.w, h=door.h;
+  const col = type==='ember' ? '#ff5722' : '#2196f3';
+  const dark = type==='ember' ? '#7a1500' : '#0d47a1';
+  // frame
+  ctx.fillStyle='#2a2228';
+  ctx.fillRect(x-4, y-4, w+8, h+4);
+  // arch
+  ctx.beginPath(); ctx.arc(x+w/2, y, w/2+4, Math.PI, 0); ctx.fill();
+  // inner portal glow
+  const pg = ctx.createLinearGradient(0,y,0,y+h);
+  pg.addColorStop(0, col); pg.addColorStop(1, dark);
+  ctx.fillStyle = pg;
+  ctx.fillRect(x, y, w, h);
+  ctx.beginPath(); ctx.arc(x+w/2, y, w/2, Math.PI, 0); ctx.fill();
+  // swirl pattern
+  ctx.strokeStyle='rgba(255,255,255,0.3)'; ctx.lineWidth=2;
+  for(let i=0;i<3;i++){
+    ctx.beginPath();
+    ctx.arc(x+w/2, y+h*0.5, 6+i*7, t*1.5+i, t*1.5+i+Math.PI*1.3);
+    ctx.stroke();
+  }
+  // emblem
+  ctx.fillStyle='rgba(255,255,255,0.9)';
+  if(type==='ember'){
+    ctx.beginPath(); ctx.moveTo(x+w/2, y+8); ctx.quadraticCurveTo(x+w/2+8, y+h/2, x+w/2, y+h-12); ctx.quadraticCurveTo(x+w/2-8, y+h/2, x+w/2, y+8); ctx.fill();
+  } else {
+    ctx.beginPath(); ctx.arc(x+w/2, y+h*0.55, 7, 0, Math.PI*2);
+    ctx.moveTo(x+w/2, y+h*0.55-7); ctx.lineTo(x+w/2-6, y+h*0.55+2); ctx.lineTo(x+w/2+6, y+h*0.55+2); ctx.fill();
+  }
+  // glow halo
+  const hg = ctx.createRadialGradient(x+w/2, y+h/2, 6, x+w/2, y+h/2, 50);
+  hg.addColorStop(0, type==='ember'?'rgba(255,90,0,0.25)':'rgba(33,150,243,0.25)');
+  hg.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=hg; ctx.beginPath(); ctx.arc(x+w/2,y+h/2,50,0,Math.PI*2); ctx.fill();
+}
+
+function drawCrate(c){
+  ctx.fillStyle='#6d4c2f';
+  ctx.fillRect(c.x, c.y, c.w, c.h);
+  ctx.fillStyle='#8d6e4a';
+  ctx.fillRect(c.x+3, c.y+3, c.w-6, c.h-6);
+  ctx.strokeStyle='#3e2c1a'; ctx.lineWidth=3;
+  ctx.strokeRect(c.x+2, c.y+2, c.w-4, c.h-4);
+  ctx.beginPath(); ctx.moveTo(c.x+3,c.y+3); ctx.lineTo(c.x+c.w-3,c.y+c.h-3);
+  ctx.moveTo(c.x+c.w-3,c.y+3); ctx.lineTo(c.x+3,c.y+c.h-3); ctx.stroke();
+  // metal corners
+  ctx.fillStyle='#4a4a4a';
+  ctx.fillRect(c.x+2,c.y+2,6,6); ctx.fillRect(c.x+c.w-8,c.y+2,6,6);
+  ctx.fillRect(c.x+2,c.y+c.h-8,6,6); ctx.fillRect(c.x+c.w-8,c.y+c.h-8,6,6);
+}
+
+function drawButton(b){
+  const press = b.pressed ? 6 : 0;
+  // base
+  ctx.fillStyle='#2a2228';
+  ctx.fillRect(b.x+2, b.y+6, b.w-4, b.h);
+  // cap
+  ctx.fillStyle = b.pressed ? b.color : '#5a4a44';
+  roundedRect(ctx, b.x+4, b.y+press, b.w-8, b.h-press, 4); ctx.fill();
+  // glow when pressed
+  if(b.pressed){
+    const g=ctx.createRadialGradient(b.x+b.w/2,b.y,2,b.x+b.w/2,b.y,40);
+    g.addColorStop(0, b.color.replace(')',',0.5)').replace('rgb','rgba'));
+    g.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle = `rgba(255,220,100,0.25)`;
+    ctx.beginPath(); ctx.arc(b.x+b.w/2, b.y, 36, 0, Math.PI*2); ctx.fill();
+  }
+}
+
+function drawGate(g){
+  if(g.cur>=1) return;
+  const o = (1-g.cur)*g.h;
+  const gx=g.x, gy=g.y+(g.h-o);
+  // bars
+  ctx.fillStyle='#4a4047';
+  ctx.fillRect(gx, gy, g.w, o);
+  ctx.fillStyle='rgba(255,255,255,0.08)';
+  for(let yy=gy; yy<gy+o; yy+=12) ctx.fillRect(gx, yy, g.w, 2);
+  ctx.strokeStyle='#2a2228'; ctx.lineWidth=2; ctx.strokeRect(gx,gy,g.w,o);
+}
+
+function drawPlatform(p){
+  const x=p.cx, y=p.cy;
+  ctx.fillStyle='#5a4a3a';
+  ctx.fillRect(x, y, p.w, p.h);
+  ctx.fillStyle='#7a6248';
+  ctx.fillRect(x, y, p.w, 4);
+  ctx.strokeStyle='#2e241c'; ctx.lineWidth=2; ctx.strokeRect(x,y,p.w,p.h);
+  // rune glow on platform
+  ctx.fillStyle='rgba(255,200,80,0.5)';
+  ctx.fillRect(x+p.w/2-8, y+5, 16, 3);
+}
+
+function drawLever(l){
+  const cx=l.x+l.w/2;
+  // base
+  ctx.fillStyle='#2a2228'; ctx.fillRect(l.x, l.y+l.h-8, l.w, 8);
+  // handle
+  ctx.strokeStyle='#8d6e4a'; ctx.lineWidth=5; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(cx, l.y+l.h-8);
+  const ang = l.on ? 0.6 : -0.6;
+  ctx.lineTo(cx + Math.sin(ang)*l.h*0.8, l.y+l.h-8 - Math.cos(ang)*l.h*0.8);
+  ctx.stroke();
+  // knob
+  ctx.fillStyle = l.on ? '#76ff03' : '#ff5252';
+  ctx.beginPath(); ctx.arc(cx + Math.sin(ang)*l.h*0.8, l.y+l.h-8 - Math.cos(ang)*l.h*0.8, 5, 0, Math.PI*2); ctx.fill();
+  if(l._near){
+    ctx.fillStyle='rgba(255,255,255,0.8)'; ctx.font='12px Trebuchet MS'; ctx.textAlign='center';
+    ctx.fillText('▼ pull', cx, l.y-6);
+  }
+}
+
+function drawWorld(t){
+  ctx.save();
+  let sx=0, sy=0;
+  if(cam.shakeT>0){ sx=(Math.random()-0.5)*cam.shakeMag*(cam.shakeT/0.4); sy=(Math.random()-0.5)*cam.shakeMag*(cam.shakeT/0.4); }
+  ctx.scale(cam.scale, cam.scale);
+  ctx.translate(-cam.x + sx, -cam.y + sy);
+
+  for(const s of solids) drawTile(s);
+  for(const h of hazards) drawHazard(h, t);
+  for(const tc of torches) drawTorch(tc, t);
+  for(const g of level._gates) drawGate(g);
+  for(const p of level._platforms) drawPlatform(p);
+  for(const l of level._levers) drawLever(l);
+  for(const c of level._crates) drawCrate(c);
+  for(const b of level._buttons) drawButton(b);
+  drawDoor(level._emberDoor, 'ember', t);
+  drawDoor(level._tideDoor, 'tide', t);
+  for(const gem of gems) drawGem(gem, t);
+
+  drawParticles();
+
+  // players
+  if(!ember.dead){
+    if(ember.atDoor) ctx.globalAlpha=0.6;
+    drawEmber(ctx, ember.x, ember.y, ember.facing, ember.animState, ember.animFrame, t);
+    ctx.globalAlpha=1;
+  }
+  if(!tide.dead){
+    if(tide.atDoor) ctx.globalAlpha=0.6;
+    drawTide(ctx, tide.x, tide.y, tide.facing, tide.animState, tide.animFrame, t);
+    ctx.globalAlpha=1;
+  }
+
+  // vignette light around players omitted for perf
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------------------
+// HUD
+// ---------------------------------------------------------------------------
+function drawHUD(){
+  ctx.save();
+  // top bar
+  ctx.fillStyle='rgba(10,6,8,0.6)'; ctx.fillRect(0,0,VW,52);
+  ctx.font='bold 22px Trebuchet MS'; ctx.textAlign='left'; ctx.textBaseline='middle';
+  ctx.fillStyle='#ffb347'; ctx.fillText('EMBER', 24, 26);
+  ctx.fillStyle='#888'; ctx.fillText('&', 110, 26);
+  ctx.fillStyle='#7fdbff'; ctx.fillText('TIDE', 130, 26);
+
+  ctx.textAlign='center';
+  ctx.fillStyle='#ddd'; ctx.font='18px Trebuchet MS';
+  ctx.fillText('Level '+(levelIndex+1)+' · '+level.name, VW/2, 26);
+
+  ctx.textAlign='right';
+  ctx.fillStyle='#ffd24d'; ctx.font='bold 18px Trebuchet MS';
+  ctx.fillText('Score '+(totalScore+levelScore), VW-24, 18);
+  // gem counts
+  let fg=0,ft=0,wg=0,wt=0;
+  for(const g of gems){ if(g.type==='fire'){ ft++; if(g.collected)fg++; } else { wt++; if(g.collected)wg++; } }
+  ctx.font='14px Trebuchet MS';
+  ctx.fillStyle='#ff7043'; ctx.fillText('◆ '+fg+'/'+ft, VW-120, 38);
+  ctx.fillStyle='#42a5f5'; ctx.fillText('◆ '+wg+'/'+wt, VW-24, 38);
+
+  // help banner
+  if(helpTimer>0){
+    const a = clamp(helpTimer,0,1)*Math.min(1,(6-helpTimer)*2 + (helpTimer<1?helpTimer:1));
+    ctx.globalAlpha = clamp(helpTimer<1?helpTimer:1, 0, 1);
+    ctx.fillStyle='rgba(10,6,8,0.8)';
+    const tw = Math.min(VW-80, 820);
+    roundedRect(ctx, VW/2-tw/2, VH-90, tw, 50, 10); ctx.fill();
+    ctx.fillStyle='#e8dcc8'; ctx.font='15px Trebuchet MS'; ctx.textAlign='center';
+    wrapText(level.help, VW/2, VH-72, tw-40, 18);
+    ctx.globalAlpha=1;
+  }
+  if(Audio.isMuted()){
+    ctx.fillStyle='#888'; ctx.font='13px Trebuchet MS'; ctx.textAlign='right'; ctx.fillText('🔇 muted', VW-24, VH-12);
+  }
+  ctx.restore();
+}
+function wrapText(text, x, y, maxW, lh){
+  const words = text.split(' '); let line=''; let yy=y; const lines=[];
+  for(const w of words){
+    const test = line+w+' ';
+    if(ctx.measureText(test).width > maxW && line){ lines.push(line); line=w+' '; } else line=test;
+  }
+  lines.push(line);
+  const startY = y - (lines.length-1)*lh/2;
+  for(let i=0;i<lines.length;i++) ctx.fillText(lines[i].trim(), x, startY+i*lh);
+}
+
+// ---------------------------------------------------------------------------
+// Start screen
+// ---------------------------------------------------------------------------
+let titleT = 0;
+function drawStart(t){
+  drawBackground(t);
+  // demo characters dancing
+  ctx.save();
+  drawEmber(ctx, VW/2-150, VH/2+40, 1, 'idle', 0, t);
+  drawTide(ctx, VW/2+150, VH/2+40, -1, 'idle', 0, t);
+  ctx.restore();
+
+  ctx.textAlign='center';
+  // title
+  const pulse = 1 + Math.sin(t*2)*0.02;
+  ctx.save();
+  ctx.translate(VW/2, 180); ctx.scale(pulse,pulse);
+  ctx.font='bold 84px Georgia, serif';
+  ctx.lineWidth=8; ctx.strokeStyle='#1a0f14'; ctx.strokeText('EMBER & TIDE', 0, 0);
+  const tg = ctx.createLinearGradient(-320,0,320,0);
+  tg.addColorStop(0,'#ff5722'); tg.addColorStop(0.45,'#ffd24d'); tg.addColorStop(0.55,'#7fdbff'); tg.addColorStop(1,'#2196f3');
+  ctx.fillStyle=tg; ctx.fillText('EMBER & TIDE', 0, 0);
+  ctx.restore();
+
+  ctx.fillStyle='#bba'; ctx.font='20px Trebuchet MS';
+  ctx.fillText('A co-operative temple puzzle for two', VW/2, 250);
+
+  // controls panels
+  const py = 360;
+  // Ember
+  ctx.fillStyle='rgba(40,20,16,0.7)'; roundedRect(ctx, VW/2-360, py, 320, 150, 12); ctx.fill();
+  ctx.strokeStyle='#ff5722'; ctx.lineWidth=2; ctx.stroke();
+  ctx.fillStyle='#ff8a33'; ctx.font='bold 22px Trebuchet MS'; ctx.fillText('EMBER  (Player 1)', VW/2-200, py+30);
+  ctx.fillStyle='#e8dcc8'; ctx.font='17px Trebuchet MS';
+  ctx.fillText('A / D — move', VW/2-200, py+62);
+  ctx.fillText('W — jump', VW/2-200, py+86);
+  ctx.fillText('S — pull lever', VW/2-200, py+110);
+  ctx.fillStyle='#ffb347'; ctx.font='15px Trebuchet MS';
+  ctx.fillText('Walks on lava · dies in water', VW/2-200, py+134);
+
+  // Tide
+  ctx.fillStyle='rgba(16,30,46,0.7)'; roundedRect(ctx, VW/2+40, py, 320, 150, 12); ctx.fill();
+  ctx.strokeStyle='#2196f3'; ctx.lineWidth=2; ctx.stroke();
+  ctx.fillStyle='#64b5f6'; ctx.font='bold 22px Trebuchet MS'; ctx.fillText('TIDE  (Player 2)', VW/2+200, py+30);
+  ctx.fillStyle='#e8dcc8'; ctx.font='17px Trebuchet MS';
+  ctx.fillText('← / → — move', VW/2+200, py+62);
+  ctx.fillText('↑ — jump', VW/2+200, py+86);
+  ctx.fillText('↓ — pull lever', VW/2+200, py+110);
+  ctx.fillStyle='#7fdbff'; ctx.font='15px Trebuchet MS';
+  ctx.fillText('Walks on water · dies in lava', VW/2+200, py+134);
+
+  // level select
+  ctx.fillStyle='#ccc'; ctx.font='17px Trebuchet MS'; ctx.textAlign='center';
+  ctx.fillText('Select level  (1 - 3) ·  green poison kills both', VW/2, py+185);
+  for(let i=0;i<LEVELS.length;i++){
+    const bx = VW/2 - 90 + i*70, by = py+200;
+    const locked = (i+1) > unlocked;
+    ctx.fillStyle = locked ? 'rgba(60,60,60,0.6)' : 'rgba(255,180,80,0.85)';
+    roundedRect(ctx, bx, by, 50, 50, 8); ctx.fill();
+    ctx.fillStyle = locked ? '#777' : '#1a0f14'; ctx.font='bold 24px Trebuchet MS';
+    ctx.fillText(locked?'🔒':String(i+1), bx+25, by+25);
+  }
+
+  // prompt
+  const blink = (Math.sin(t*4)+1)/2;
+  ctx.globalAlpha = 0.4+0.6*blink;
+  ctx.fillStyle='#ffd24d'; ctx.font='bold 26px Trebuchet MS';
+  ctx.fillText('Press ENTER to descend', VW/2, py+290);
+  ctx.globalAlpha=1;
+}
+
+function drawComplete(t){
+  drawWorld(t);
+  ctx.fillStyle='rgba(10,6,8,0.78)'; ctx.fillRect(0,0,VW,VH);
+  ctx.textAlign='center';
+  const s = 1 + Math.sin(completeTimer*4)*0.05*Math.max(0,1-completeTimer);
+  ctx.save(); ctx.translate(VW/2, VH/2-80); ctx.scale(s,s);
+  ctx.font='bold 64px Georgia, serif';
+  const tg = ctx.createLinearGradient(-260,0,260,0);
+  tg.addColorStop(0,'#ff8a33'); tg.addColorStop(1,'#64b5f6');
+  ctx.fillStyle=tg; ctx.strokeStyle='#1a0f14'; ctx.lineWidth=6;
+  ctx.strokeText('SANCTUM CLEARED', 0, 0); ctx.fillText('SANCTUM CLEARED', 0, 0);
+  ctx.restore();
+
+  let fg=0,ft=0,wg=0,wt=0;
+  for(const g of gems){ if(g.type==='fire'){ ft++; if(g.collected)fg++; } else { wt++; if(g.collected)wg++; } }
+  ctx.fillStyle='#e8dcc8'; ctx.font='24px Trebuchet MS';
+  ctx.fillText('Level '+(levelIndex+1)+' Score: '+(levelScore)+'  ·  Gems '+(fg+wg)+'/'+(ft+wt), VW/2, VH/2-10);
+  ctx.fillStyle='#ffd24d'; ctx.font='bold 28px Trebuchet MS';
+  ctx.fillText('Total: '+totalScore, VW/2, VH/2+30);
+
+  const blink=(Math.sin(t*4)+1)/2; ctx.globalAlpha=0.4+0.6*blink;
+  ctx.fillStyle='#fff'; ctx.font='22px Trebuchet MS';
+  if(levelIndex+1 < LEVELS.length)
+    ctx.fillText('Press ENTER for next sanctum  ·  Esc for menu', VW/2, VH/2+100);
+  else
+    ctx.fillText('All sanctums cleared! Press ENTER for menu', VW/2, VH/2+100);
+  ctx.globalAlpha=1;
+}
+
+// ---------------------------------------------------------------------------
+// Main loop
+// ---------------------------------------------------------------------------
+let last = performance.now();
+let gt = 0;
+function loop(now){
+  let dt = (now - last)/1000; last = now;
+  if(dt > 0.05) dt = 0.05; // clamp
+  gt += dt;
+
+  // global keys
+  if(consume('m')) Audio.toggleMute();
+
+  if(state === GS.START){
+    if(consume('Enter')){ Audio.startDrone(); startLevel(Math.min(levelIndex, unlocked-1)); }
+    for(let i=1;i<=LEVELS.length;i++){
+      if(consume(String(i)) && i<=unlocked){ levelIndex=i-1; Audio.startDrone(); startLevel(i-1); }
+    }
+    drawStart(gt);
+  }
+  else if(state === GS.PLAYING){
+    if(!paused){
+      if(consume('Escape')){ state = GS.START; }
+      else if(consume('r')){ parseLevel(levelIndex); }
+      else {
+        levelTime += dt;
+        if(helpTimer>0) helpTimer -= dt;
+        updateMechanisms(dt);
+        updateCrates(dt);
+        updatePlayer(ember, dt, null);
+        updatePlayer(tide, dt, null);
+        updateAmbientSteam(dt);
+        updateParticles(dt);
+        updateCamera(dt);
+        checkDoors();
+      }
+    }
+    drawBackground(gt);
+    drawWorld(gt);
+    drawHUD();
+    if(paused){
+      ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.fillRect(0,0,VW,VH);
+      ctx.fillStyle='#fff'; ctx.font='40px Trebuchet MS'; ctx.textAlign='center';
+      ctx.fillText('PAUSED', VW/2, VH/2);
+      ctx.font='18px Trebuchet MS'; ctx.fillText('(click the window to resume)', VW/2, VH/2+40);
+    }
+  }
+  else if(state === GS.COMPLETE){
+    completeTimer += dt;
+    updateParticles(dt);
+    if(consume('Enter')){
+      if(levelIndex+1 < LEVELS.length){ startLevel(levelIndex+1); }
+      else { state = GS.START; }
+    }
+    if(consume('Escape')) state = GS.START;
+    drawComplete(gt);
+  }
+
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,1584 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GEAR WORKS</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { width:100%; height:100%; background:#0a0d10; overflow:hidden; }
+  body { display:flex; align-items:center; justify-content:center;
+    font-family:'Courier New',monospace; }
+  #wrap { position:relative; width:100%; height:100%; }
+  canvas { display:block; width:100%; height:100%; background:#0e1418;
+    image-rendering:auto; }
+  #hint { position:absolute; left:50%; bottom:10px; transform:translateX(-50%);
+    color:#cdb37a; font-size:12px; opacity:.5; pointer-events:none; letter-spacing:2px;
+    text-shadow:0 1px 2px #000; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game"></canvas>
+  <div id="hint">M = mute &nbsp;·&nbsp; P = pause &nbsp;·&nbsp; R = restart level</div>
+</div>
+<script>
+"use strict";
+(function(){
+
+// ============================================================ CANVAS / DPR
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let VW = 960, VH = 540;       // virtual render size (logical)
+let scale = 1, ox = 0, oy = 0; // letterbox transform
+
+function resize(){
+  const w = window.innerWidth, h = window.innerHeight;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.floor(w * dpr);
+  canvas.height = Math.floor(h * dpr);
+  canvas.style.width = w + 'px';
+  canvas.style.height = h + 'px';
+  // fit virtual 16:9 into the screen (contain)
+  scale = Math.min(w / VW, h / VH);
+  ox = (w - VW * scale) / 2;
+  oy = (h - VH * scale) / 2;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resize);
+
+// ============================================================ AUDIO (procedural)
+const Sound = (function(){
+  let actx = null, master = null;
+  let muted = false;
+  let bgTimer = 0, bgStep = 0;
+  let enabled = false;
+
+  function ensure(){
+    if (actx) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      actx = new AC();
+      master = actx.createGain();
+      master.gain.value = 0.5;
+      master.connect(actx.destination);
+      enabled = true;
+    } catch(e){ enabled = false; }
+  }
+  function resume(){ ensure(); if (actx && actx.state === 'suspended'){ try{ actx.resume(); }catch(e){} } }
+
+  function tone(freq, dur, type, vol, atk, decayCurve){
+    if (!enabled || muted || !actx) return;
+    const t = actx.currentTime;
+    const o = actx.createOscillator();
+    const g = actx.createGain();
+    o.type = type || 'square';
+    o.frequency.setValueAtTime(freq, t);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol||0.2), t + (atk||0.005));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + (dur||0.15));
+    o.connect(g); g.connect(master);
+    o.start(t); o.stop(t + (dur||0.15) + 0.02);
+    return o;
+  }
+  function noise(dur, vol, filterFreq, type){
+    if (!enabled || muted || !actx) return;
+    const t = actx.currentTime;
+    const n = Math.floor((dur||0.2) * actx.sampleRate);
+    const buf = actx.createBuffer(1, n, actx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i=0;i<n;i++){ d[i] = (Math.random()*2-1) * (1 - i/n); }
+    const src = actx.createBufferSource(); src.buffer = buf;
+    const f = actx.createBiquadFilter(); f.type = type||'lowpass'; f.frequency.value = filterFreq||1000;
+    const g = actx.createGain(); g.gain.value = vol||0.2;
+    src.connect(f); f.connect(g); g.connect(master);
+    src.start(t); src.stop(t + (dur||0.2));
+  }
+
+  const api = {
+    setMuted(m){ muted = m; if (master) master.gain.value = m ? 0 : 0.5; },
+    isMuted(){ return muted; },
+    resume,
+    jump(){ resume(); tone(420, 0.12, 'square', 0.18, 0.004); tone(640, 0.1, 'square', 0.10, 0.01); },
+    land(){ resume(); noise(0.09, 0.16, 600); tone(120, 0.08, 'sine', 0.12); },
+    button(){ resume(); tone(700, 0.05, 'square', 0.16); tone(900, 0.06, 'square', 0.10); },
+    whir(){ resume(); tone(220, 0.25, 'sawtooth', 0.07, 0.05); tone(330, 0.25, 'sawtooth', 0.05, 0.08); },
+    laser(){ resume(); tone(160, 0.18, 'sawtooth', 0.06); },
+    crusher(){ resume(); noise(0.3, 0.32, 280); tone(70, 0.28, 'sine', 0.25); },
+    steam(){ resume(); noise(0.35, 0.10, 2400, 'highpass'); },
+    cog(){ resume(); tone(880, 0.07, 'triangle', 0.16); tone(1320, 0.09, 'triangle', 0.12, 0.02); },
+    death(){ resume(); noise(0.4, 0.25, 500); tone(200, 0.4, 'sawtooth', 0.18); tone(90, 0.5, 'sine', 0.2); },
+    levelWin(){ resume(); [523,659,784,1047].forEach((f,i)=> setTimeout(()=>tone(f,0.22,'triangle',0.2,0.01), i*120)); },
+    gameWin(){ resume(); [523,659,784,1047,1319].forEach((f,i)=> setTimeout(()=>tone(f,0.3,'triangle',0.22,0.01), i*150)); },
+    // industrial background loop (called every frame with dt)
+    bg(dt, playing){
+      if (!enabled || muted || !actx || !playing) return;
+      bgTimer -= dt;
+      if (bgTimer <= 0){
+        bgTimer = 0.28; // tempo
+        bgStep = (bgStep + 1) % 8;
+        // low industrial thud on the beat
+        if (bgStep % 2 === 0){ noise(0.12, 0.05, 200); tone(55, 0.14, 'sine', 0.07); }
+        if (bgStep === 4){ tone(82, 0.16, 'triangle', 0.05); }
+        // metallic tick
+        noise(0.04, 0.025, 4000, 'highpass');
+        // bass clank arpeggio
+        const notes = [110, 0, 138, 0, 110, 0, 165, 138];
+        if (notes[bgStep]) tone(notes[bgStep], 0.18, 'sawtooth', 0.035, 0.02);
+      }
+    }
+  };
+  return api;
+})();
+
+// ============================================================ INPUT
+const keys = {};
+const justPressed = {};
+function keyName(e){
+  let k = e.key;
+  if (k === ' ') k = 'Space';
+  return k;
+}
+window.addEventListener('keydown', function(e){
+  const k = keyName(e);
+  if (!keys[k]) justPressed[k] = true;
+  keys[k] = true;
+  Sound.resume();
+  // prevent page scroll on arrows/space
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].indexOf(k) !== -1) e.preventDefault();
+  handleGlobalKeys(k);
+});
+window.addEventListener('keyup', function(e){ keys[keyName(e)] = false; });
+window.addEventListener('blur', function(){ for (const k in keys) keys[k] = false; if (State.mode === 'play') State.mode = 'pause'; });
+
+function pressed(k){ return !!justPressed[k]; }
+function down(k){ return !!keys[k]; }
+function clearJust(){ for (const k in justPressed) justPressed[k] = false; }
+
+// ============================================================ GLOBAL STATE
+const State = {
+  mode: 'start',     // start | play | pause | levelclear | gameover | gamewin
+  levelIndex: 0,
+  cogs: 0,
+  totalCogs: 0,
+  lives: 5,
+  clearTimer: 0,
+};
+
+// ============================================================ HELPERS
+function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+function lerp(a,b,t){ return a+(b-a)*t; }
+function aabb(a,b){ return a.x < b.x+b.w && a.x+a.w > b.x && a.y < b.y+b.h && a.y+a.h > b.y; }
+function rnd(a,b){ return a + Math.random()*(b-a); }
+
+// ============================================================ PARTICLES
+const particles = [];
+function spawnParticle(x,y,vx,vy,life,color,size,grav,kind){
+  particles.push({x,y,vx,vy,life,max:life,color,size:size||2,grav:grav==null?900:grav,kind:kind||'dot'});
+}
+function spark(x,y,n,color){
+  for (let i=0;i<(n||6);i++){
+    const a = rnd(0,Math.PI*2), s = rnd(80,260);
+    spawnParticle(x,y,Math.cos(a)*s,Math.sin(a)*s-60,rnd(0.25,0.6),color||'#ffd24d',rnd(1.5,3),700,'spark');
+  }
+}
+function steamPuff(x,y,n){
+  for (let i=0;i<(n||4);i++){
+    spawnParticle(x+rnd(-6,6),y,rnd(-20,20),rnd(-50,-95),rnd(0.7,1.4),'#cfd8dc',rnd(5,11),-30,'steam');
+  }
+}
+function oilSplat(x,y){
+  for (let i=0;i<8;i++){
+    const a = rnd(-Math.PI,0), s = rnd(40,160);
+    spawnParticle(x,y,Math.cos(a)*s,Math.sin(a)*s,rnd(0.4,0.9),'#1b2426',rnd(2,4),900,'dot');
+  }
+}
+function updateParticles(dt){
+  for (let i=particles.length-1;i>=0;i--){
+    const p = particles[i];
+    p.life -= dt;
+    if (p.life <= 0){ particles.splice(i,1); continue; }
+    p.vy += p.grav*dt;
+    p.x += p.vx*dt; p.y += p.vy*dt;
+    if (p.kind==='steam'){ p.size += dt*10; p.vx *= 0.98; }
+  }
+}
+function drawParticles(cam){
+  for (const p of particles){
+    const a = clamp(p.life/p.max,0,1);
+    const sx = p.x - cam.x, sy = p.y - cam.y;
+    if (p.kind==='steam'){
+      ctx.globalAlpha = a*0.45;
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(sx,sy,p.size,0,Math.PI*2); ctx.fill();
+    } else if (p.kind==='spark'){
+      ctx.globalAlpha = a;
+      ctx.fillStyle = p.color;
+      ctx.fillRect(sx-p.size/2, sy-p.size/2, p.size, p.size);
+      ctx.globalAlpha = a*0.4;
+      ctx.fillRect(sx-p.vx*0.01-p.size/2, sy-p.vy*0.01-p.size/2, p.size, p.size);
+    } else {
+      ctx.globalAlpha = a;
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(sx,sy,p.size,0,Math.PI*2); ctx.fill();
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ============================================================ CAMERA
+const cam = { x:0, y:0, shake:0, shakeT:0 };
+function addShake(amt){ cam.shake = Math.max(cam.shake, amt); }
+
+// ============================================================ ROBOT SPRITE DRAWING
+// Two distinct robots, drawn procedurally with frames.
+// pal: body, dark, light, eye, accent
+const PAL_P1 = { body:'#f2c12e', dark:'#9c7a13', light:'#ffe27a', eye:'#26ffe6', accent:'#3a2f08', led:'#ff5a3c' };
+const PAL_P2 = { body:'#3aa0e8', dark:'#1c5e95', light:'#8fd0ff', eye:'#ffe24d', accent:'#0c2438', led:'#5dff9a' };
+
+function drawRobot(g, x, y, w, h, facing, pose, frame, pal, blink, bob){
+  // x,y = top-left of bounding box in screen space; w,h size.
+  g.save();
+  g.translate(x + w/2, y + h);   // anchor at feet center
+  g.scale(facing, 1);
+  const u = w / 16;              // pixel unit (sprite designed on ~16 wide grid)
+  function px(gx,gy,gw,gh,c){ g.fillStyle=c; g.fillRect(gx*u, gy*u, gw*u, gh*u); }
+  // legs / treads
+  const legY = -2;
+  let l1=0, l2=0;
+  if (pose==='run'){
+    const ph = frame % 6;
+    l1 = Math.round(Math.sin(ph/6*Math.PI*2)*1.5);
+    l2 = Math.round(Math.sin(ph/6*Math.PI*2 + Math.PI)*1.5);
+  } else if (pose==='jump'){ l1=-1; l2=-1; }
+  else if (pose==='fall'){ l1=1; l2=1; }
+  // tread base (dark)
+  px(-6, legY-2, 12, 3, pal.dark);
+  // tread wheels (move with run)
+  px(-6, legY-1, 3, 2, pal.accent);
+  px(-1+l1, legY-1, 3, 2, pal.accent);
+  px(3+l2, legY-1, 3, 2, pal.accent);
+  // tread wheel highlight
+  g.fillStyle = pal.light; g.globalAlpha=0.5;
+  g.fillRect((-5)*u, (legY-1)*u, 1*u, 1*u);
+  g.globalAlpha=1;
+
+  const bodyTop = legY - 2 - 9 + Math.round(bob||0); // body block
+  // body shadow side
+  px(-5, bodyTop, 10, 9, pal.body);
+  px(-5, bodyTop, 2, 9, pal.dark);          // left shade
+  px(3, bodyTop, 2, 9, pal.light);          // right highlight
+  // chest panel
+  px(-3, bodyTop+3, 6, 4, pal.accent);
+  // gauge / LED on chest
+  g.fillStyle = blink ? pal.dark : pal.led;
+  g.fillRect((-2)*u, (bodyTop+4)*u, 1.6*u, 1.6*u);
+  g.fillStyle = pal.light;
+  g.fillRect((1)*u, (bodyTop+4)*u, 1.4*u, 1.4*u);
+  // bolts
+  px(-5, bodyTop+1, 1, 1, pal.accent);
+  px(4, bodyTop+1, 1, 1, pal.accent);
+
+  // head
+  const headTop = bodyTop - 6;
+  px(-4, headTop, 8, 6, pal.light);
+  px(-4, headTop, 8, 1, pal.dark);
+  px(-4, headTop, 2, 6, pal.dark);
+  // visor
+  px(-3, headTop+2, 6, 2, pal.accent);
+  // eyes (glow). blink = thin line
+  g.fillStyle = pal.eye;
+  if (blink){
+    g.fillRect((-2.5)*u, (headTop+3)*u, 2*u, 0.6*u);
+    g.fillRect((0.5)*u, (headTop+3)*u, 2*u, 0.6*u);
+  } else {
+    g.fillRect((-2.5)*u, (headTop+2.4)*u, 2*u, 1.6*u);
+    g.fillRect((0.8)*u, (headTop+2.4)*u, 2*u, 1.6*u);
+    // eye glow
+    g.globalAlpha = 0.35; g.fillStyle = pal.eye;
+    g.fillRect((-3)*u, (headTop+2)*u, 3*u, 2.5*u);
+    g.fillRect((0.3)*u, (headTop+2)*u, 3*u, 2.5*u);
+    g.globalAlpha = 1;
+  }
+  // antenna
+  px(0, headTop-3, 1, 3, pal.dark);
+  g.fillStyle = pal.led;
+  const blinkLed = ((frame>>3) & 1);
+  g.globalAlpha = blinkLed?1:0.4;
+  g.beginPath(); g.arc((0.5)*u, (headTop-3)*u, 1.4*u, 0, Math.PI*2); g.fill();
+  g.globalAlpha = 1;
+
+  // arms / push pose
+  if (pose==='push'){
+    px(4, bodyTop+2, 4, 2, pal.body);   // extended arm front
+    px(7, bodyTop+1, 1, 4, pal.dark);   // hand
+  } else if (pose==='jump' || pose==='fall'){
+    px(-7, bodyTop+1, 2, 3, pal.body);
+    px(5, bodyTop+1, 2, 3, pal.body);
+  } else {
+    const armBob = pose==='run' ? Math.round(Math.sin(frame/6*Math.PI*2)*1) : 0;
+    px(-6, bodyTop+3+armBob, 2, 3, pal.body);
+    px(4, bodyTop+3-armBob, 2, 3, pal.body);
+  }
+  g.restore();
+}
+
+// ============================================================ PLAYER
+function Player(x, y, scheme, pal){
+  this.x = x; this.y = y; this.w = 26; this.h = 34;
+  this.vx = 0; this.vy = 0;
+  this.onGround = false;
+  this.facing = 1;
+  this.scheme = scheme;     // {left,right,up,act}
+  this.pal = pal;
+  this.coyote = 0;
+  this.jumpBuf = 0;
+  this.frame = 0;
+  this.animT = 0;
+  this.pose = 'idle';
+  this.blinkT = rnd(1,3);
+  this.blink = false;
+  this.bob = 0;
+  this.dead = false;
+  this.spawnX = x; this.spawnY = y;
+  this.atExit = false;
+  this.carry = null;     // crate being pushed reference
+  this.beltVx = 0;       // conveyor contribution
+}
+Player.prototype.respawn = function(){
+  this.x = this.spawnX; this.y = this.spawnY;
+  this.vx = 0; this.vy = 0; this.dead = false; this.atExit = false;
+};
+Player.prototype.setSpawn = function(x,y){ this.spawnX = x; this.spawnY = y; };
+
+// ============================================================ LEVEL DATA
+// Tile-based authoring. Each level: width/height in tiles, TILE px, layout via
+// object arrays. Coordinates in pixels derived from tiles.
+const TILE = 40;
+
+// Build level objects from a compact spec
+function makeLevel(spec){
+  const lv = {
+    w: spec.w * TILE, h: spec.h * TILE,
+    solids: [],      // static platforms {x,y,w,h, kind}
+    belts: [],       // conveyor {x,y,w,h,dir,speed}
+    crushers: [],    // {x,y,w,h, range, period, phase, downSpeed, paused}
+    lasers: [],      // {x1,y1,x2,y2, kind:'h'|'v', sweep, base, range, speed}
+    gears: [],       // {x,y,r, hazard}
+    buttons: [],     // {x,y,w,h, target, pressed, lastPressed}
+    gates: [],       // {id, x,y,w,h, openTarget, open(0..1)}
+    bridges: [],     // {id, x,y,w,h, segs, ext(0..1)}
+    crates: [],      // {x,y,w,h, vx,vy, onGround, restX, restY}
+    cogs: [],        // {x,y, taken}
+    steamVents: [],  // {x,y, t, period}
+    checkpoints: [], // {x,y,w,h, active}
+    exit: spec.exit, // {x,y,w,h, lit}
+    spawn1: spec.spawn1, spawn2: spec.spawn2,
+    name: spec.name,
+    intro: spec.intro,
+  };
+  spec.build(lv);
+  return lv;
+}
+
+function tx(t){ return t*TILE; }
+
+// ---- LEVEL 1: the basics — belts, a crusher, a co-op button gate, crates ----
+const LEVELS = [];
+
+LEVELS.push(makeLevel({
+  w: 34, h: 14, name:'BOOT SEQUENCE',
+  intro:'Reach the EXIT together. One robot weighs the BUTTON to open the GATE.',
+  spawn1:{x:tx(1)+8, y:tx(10)}, spawn2:{x:tx(2)+8, y:tx(10)},
+  exit:{x:tx(31), y:tx(8), w:48, h:80, lit:false},
+  build(lv){
+    // floor
+    lv.solids.push({x:0,y:tx(12),w:tx(11),h:tx(2),kind:'floor'});
+    // gap then belt section
+    lv.belts.push({x:tx(11),y:tx(12),w:tx(5),h:tx(1),dir:1,speed:120});
+    lv.solids.push({x:tx(11),y:tx(13),w:tx(5),h:tx(1),kind:'floor'});
+    // a crusher over the belt approach
+    lv.crushers.push({x:tx(13),y:tx(7),w:tx(2),h:tx(2),range:tx(3),period:2.4,phase:0,paused:false,pos:0,down:false});
+    // ground after belt
+    lv.solids.push({x:tx(16),y:tx(12),w:tx(6),h:tx(2),kind:'floor'});
+    // cog rewards
+    lv.cogs.push({x:tx(13)+TILE/2,y:tx(11),taken:false});
+    lv.cogs.push({x:tx(18)+TILE/2,y:tx(9),taken:false});
+    // co-op gate: a wall blocks the path; button opens gate
+    lv.gates.push({id:'g1',x:tx(23),y:tx(7),w:tx(1),h:tx(5),open:0,openTarget:0});
+    lv.buttons.push({x:tx(18),y:tx(11)+8,w:tx(2),h:14,target:'g1',pressed:false,lastPressed:false});
+    // ground beyond gate (lower so only opens when gate up)
+    lv.solids.push({x:tx(22),y:tx(12),w:tx(10),h:tx(2),kind:'floor'});
+    // ledge with exit, needs a crate to climb
+    lv.solids.push({x:tx(29),y:tx(10),w:tx(5),h:tx(1),kind:'floor'});
+    lv.crates.push({x:tx(25),y:tx(11),w:34,h:34,vx:0,vy:0,onGround:false});
+    // checkpoint mid
+    lv.checkpoints.push({x:tx(16)+10,y:tx(10),w:20,h:tx(2),active:false});
+    // ambient gears (background hazard-free big ones handled in parallax)
+    lv.gears.push({x:tx(20),y:tx(6),r:46,hazard:true,spin:1});
+    // steam vent
+    lv.steamVents.push({x:tx(9)+10,y:tx(12),t:0,period:1.8});
+  }
+}));
+
+// ---- LEVEL 2: laser timing + crusher-pause co-op + bridge ----
+LEVELS.push(makeLevel({
+  w: 40, h: 15, name:'PRESSURE LINE',
+  intro:'A robot on the BUTTON pauses the CRUSHER so the other can cross. Mind the LASERS.',
+  spawn1:{x:tx(1)+8, y:tx(11)}, spawn2:{x:tx(2)+8, y:tx(11)},
+  exit:{x:tx(37), y:tx(9), w:48, h:80, lit:false},
+  build(lv){
+    lv.solids.push({x:0,y:tx(13),w:tx(8),h:tx(2),kind:'floor'});
+    // button that pauses crusher c1 (target 'pause:c1')
+    lv.buttons.push({x:tx(5),y:tx(12)+8,w:tx(2),h:14,target:'pause:c1',pressed:false,lastPressed:false});
+    // sweeping laser early (horizontal vertical beam moving up/down)
+    lv.lasers.push({kind:'v', x:tx(9)+TILE/2, y1:tx(7), y2:tx(13), base:tx(7), range:tx(5), pos:0, speed:1.4, on:true});
+    // belt bridge
+    lv.solids.push({x:tx(8),y:tx(13),w:tx(4),h:tx(2),kind:'floor'});
+    // crusher c1 over a narrow passage
+    lv.crushers.push({id:'c1',x:tx(13),y:tx(7),w:tx(2),h:tx(2),range:tx(4),period:2.0,phase:0,paused:false,pos:0,down:false});
+    lv.solids.push({x:tx(12),y:tx(13),w:tx(6),h:tx(2),kind:'floor'});
+    lv.cogs.push({x:tx(14)+TILE/2,y:tx(11),taken:false});
+    // checkpoint after crusher
+    lv.checkpoints.push({x:tx(17),y:tx(11),w:20,h:tx(2),active:false});
+    // gap crossed by extendable bridge controlled by a 2nd button
+    lv.bridges.push({id:'br1',x:tx(20),y:tx(11),w:tx(5),h:14,ext:0});
+    lv.buttons.push({x:tx(16),y:tx(12)+8,w:tx(2),h:14,target:'bridge:br1',pressed:false,lastPressed:false});
+    lv.solids.push({x:tx(18),y:tx(13),w:tx(2),h:tx(2),kind:'floor'});  // stand for button2
+    // horizontal sweeping laser over the bridge
+    lv.lasers.push({kind:'h', y:tx(9), x1:tx(20), x2:tx(25), base:tx(20), range:0, pos:0, speed:1.0, on:true, blink:true, blinkT:0});
+    // landing after bridge
+    lv.solids.push({x:tx(25),y:tx(13),w:tx(15),h:tx(2),kind:'floor'});
+    lv.cogs.push({x:tx(28)+TILE/2,y:tx(11),taken:false});
+    // hazard gear edge
+    lv.gears.push({x:tx(30),y:tx(11),r:42,hazard:true,spin:-1});
+    // ledge to exit
+    lv.solids.push({x:tx(35),y:tx(11),w:tx(5),h:tx(1),kind:'floor'});
+    lv.crates.push({x:tx(33),y:tx(12),w:34,h:34,vx:0,vy:0,onGround:false});
+    lv.steamVents.push({x:tx(22)+10,y:tx(13),t:0.5,period:2.2});
+  }
+}));
+
+// ---- LEVEL 3: the gauntlet — everything combined ----
+LEVELS.push(makeLevel({
+  w: 46, h: 16, name:'CORE MELTDOWN',
+  intro:'Final escape. Use crates on buttons, time the crushers and lasers. Stay together!',
+  spawn1:{x:tx(1)+8, y:tx(12)}, spawn2:{x:tx(2)+8, y:tx(12)},
+  exit:{x:tx(43), y:tx(8), w:48, h:80, lit:false},
+  build(lv){
+    lv.solids.push({x:0,y:tx(14),w:tx(7),h:tx(2),kind:'floor'});
+    // weigh button with a crate to hold a far gate open (crate-on-button)
+    lv.gates.push({id:'gA',x:tx(11),y:tx(8),w:tx(1),h:tx(6),open:0,openTarget:0});
+    lv.buttons.push({x:tx(3),y:tx(13)+8,w:tx(2),h:14,target:'gA',pressed:false,lastPressed:false});
+    lv.crates.push({x:tx(5),y:tx(13),w:34,h:34,vx:0,vy:0,onGround:false});
+    // belt run toward gate
+    lv.belts.push({x:tx(7),y:tx(14),w:tx(4),h:tx(1),dir:1,speed:140});
+    lv.solids.push({x:tx(7),y:tx(15),w:tx(4),h:tx(1),kind:'floor'});
+    // through gate
+    lv.solids.push({x:tx(11),y:tx(14),w:tx(6),h:tx(2),kind:'floor'});
+    lv.cogs.push({x:tx(13)+TILE/2,y:tx(12),taken:false});
+    lv.checkpoints.push({x:tx(12),y:tx(12),w:20,h:tx(2),active:false});
+    // double crusher field with pause button
+    lv.buttons.push({x:tx(15),y:tx(13)+8,w:tx(2),h:14,target:'pause:cc',pressed:false,lastPressed:false});
+    lv.crushers.push({id:'cc',x:tx(18),y:tx(8),w:tx(2),h:tx(2),range:tx(4),period:1.8,phase:0,paused:false,pos:0,down:false});
+    lv.crushers.push({id:'cc',x:tx(21),y:tx(8),w:tx(2),h:tx(2),range:tx(4),period:1.8,phase:0.9,paused:false,pos:0,down:false});
+    lv.solids.push({x:tx(17),y:tx(14),w:tx(8),h:tx(2),kind:'floor'});
+    // belt reversing + laser
+    lv.belts.push({x:tx(25),y:tx(14),w:tx(5),h:tx(1),dir:-1,speed:130});
+    lv.solids.push({x:tx(25),y:tx(15),w:tx(5),h:tx(1),kind:'floor'});
+    lv.lasers.push({kind:'v', x:tx(27)+TILE/2, y1:tx(8), y2:tx(14), base:tx(8), range:tx(6), pos:0, speed:1.7, on:true});
+    lv.cogs.push({x:tx(28)+TILE/2,y:tx(12),taken:false});
+    lv.checkpoints.push({x:tx(31),y:tx(12),w:20,h:tx(2),active:false});
+    lv.solids.push({x:tx(30),y:tx(14),w:tx(5),h:tx(2),kind:'floor'});
+    // bridge over pit with button (co-op), bridge button must be held
+    lv.bridges.push({id:'brF',x:tx(35),y:tx(12),w:tx(4),h:14,ext:0});
+    lv.buttons.push({x:tx(32),y:tx(13)+8,w:tx(2),h:14,target:'bridge:brF',pressed:false,lastPressed:false});
+    lv.lasers.push({kind:'h', y:tx(10), x1:tx(35), x2:tx(39), base:0, range:0, pos:0, speed:1.0, on:true, blink:true, blinkT:0});
+    // exit ledge — needs crate brought along OR jump. Provide crate.
+    lv.solids.push({x:tx(39),y:tx(14),w:tx(7),h:tx(2),kind:'floor'});
+    lv.solids.push({x:tx(41),y:tx(12),w:tx(5),h:tx(1),kind:'floor'});
+    lv.crates.push({x:tx(40),y:tx(13),w:34,h:34,vx:0,vy:0,onGround:false});
+    lv.cogs.push({x:tx(38)+TILE/2,y:tx(12),taken:false});
+    lv.gears.push({x:tx(20),y:tx(6),r:54,hazard:false,spin:1});
+    lv.gears.push({x:tx(36),y:tx(13),r:40,hazard:true,spin:-1});
+    lv.steamVents.push({x:tx(10)+10,y:tx(14),t:0,period:1.6});
+    lv.steamVents.push({x:tx(24)+10,y:tx(14),t:0.7,period:2.0});
+  }
+}));
+
+// ============================================================ GAME WORLD STATE
+let level = null;
+let players = [];
+let levelTime = 0;
+
+function loadLevel(i){
+  level = LEVELS[i];
+  // reset dynamic state on a fresh copy basis (mutate but reset toggles)
+  level.exit.lit = false;
+  for (const c of level.crushers){ c.pos = 0; c.down = false; c.t = (c.phase||0)*c.period; c.paused=false; }
+  for (const g of level.gates){ g.open = 0; g.openTarget = 0; }
+  for (const b of level.bridges){ b.ext = 0; }
+  for (const bt of level.buttons){ bt.pressed = false; bt.lastPressed=false; }
+  for (const cp of level.checkpoints){ cp.active = false; }
+  for (const cg of level.cogs){ cg.taken = false; }
+  for (const ven of level.steamVents){ ven.t = ven.period*0.5; }
+  for (const cr of level.crates){ if (cr.restX===undefined){ cr.restX=cr.x; cr.restY=cr.y; } cr.x=cr.restX; cr.y=cr.restY; cr.vx=0; cr.vy=0; }
+  for (const ls of level.lasers){ ls.pos = 0; if (ls.blink) ls.blinkT = 0; }
+  // count cogs
+  State.totalCogs = level.cogs.length;
+  // players
+  players = [
+    new Player(level.spawn1.x, level.spawn1.y, {left:'a',right:'d',up:'w',act:'s'}, PAL_P1),
+    new Player(level.spawn2.x, level.spawn2.y, {left:'ArrowLeft',right:'ArrowRight',up:'ArrowUp',act:'ArrowDown'}, PAL_P2),
+  ];
+  levelTime = 0;
+  particles.length = 0;
+  cam.x = 0; cam.y = 0; cam.shake = 0;
+}
+
+function startGame(){
+  State.levelIndex = 0;
+  State.cogs = 0;
+  State.lives = 5;
+  loadLevel(0);
+  State.mode = 'play';
+  Sound.resume();
+}
+
+// ============================================================ PHYSICS CONSTS
+const GRAV = 1800;
+const MOVE_ACC = 2600;
+const AIR_ACC = 1700;
+const FRICTION = 2400;
+const MAX_RUN = 250;
+const JUMP_V = 560;
+const TERMINAL = 900;
+const COYOTE = 0.10;
+const JUMPBUF = 0.12;
+
+// gather all solid rects currently active (incl gates closed, bridges extended, crates)
+function collectSolids(){
+  const out = [];
+  for (const s of level.solids) out.push(s);
+  for (const b of level.belts) out.push({x:b.x,y:b.y,w:b.w,h:b.h,kind:'belt',belt:b});
+  // gates: solid when open<0.9 (closed/partial blocks). Gate slides up to open.
+  for (const g of level.gates){
+    const yoff = g.h * g.open;             // slides up
+    if (g.open < 0.98) out.push({x:g.x, y:g.y+yoff, w:g.w, h:g.h-yoff, kind:'gate'});
+  }
+  // bridges: solid only across extended portion
+  for (const b of level.bridges){
+    if (b.ext > 0.05) out.push({x:b.x, y:b.y, w:b.w*b.ext, h:b.h, kind:'bridge'});
+  }
+  // crushers: solid bodies (the head)
+  for (const c of level.crushers){
+    out.push({x:c.x, y:c.y + c.pos, w:c.w, h:c.h, kind:'crusherhead', crusher:c});
+  }
+  return out;
+}
+
+// ============================================================ UPDATE LOGIC
+function updatePlayer(p, dt, solids){
+  if (p.dead) return;
+  const sc = p.scheme;
+  let dir = 0;
+  if (down(sc.left)) dir -= 1;
+  if (down(sc.right)) dir += 1;
+  const wantJump = pressed(sc.up);
+  if (wantJump) p.jumpBuf = JUMPBUF;
+  p.jumpBuf -= dt;
+
+  const acc = p.onGround ? MOVE_ACC : AIR_ACC;
+  if (dir !== 0){
+    p.vx += dir * acc * dt;
+    p.facing = dir;
+    if (p.vx > MAX_RUN) p.vx = MAX_RUN;
+    if (p.vx < -MAX_RUN) p.vx = -MAX_RUN;
+  } else if (p.onGround){
+    const f = FRICTION * dt;
+    if (p.vx > f) p.vx -= f; else if (p.vx < -f) p.vx += f; else p.vx = 0;
+  }
+
+  // jump (with coyote + buffer + variable height)
+  if (p.coyote > 0 && p.jumpBuf > 0){
+    p.vy = -JUMP_V;
+    p.onGround = false;
+    p.coyote = 0;
+    p.jumpBuf = 0;
+    Sound.jump();
+    spawnParticle(p.x+p.w/2, p.y+p.h, rnd(-40,40), rnd(20,60), 0.3, '#9aa', 3, 600, 'dot');
+  }
+  // variable height: release of jump cuts upward velocity
+  if (!down(sc.up) && p.vy < -180) p.vy = -180;
+
+  // gravity
+  p.vy += GRAV * dt;
+  if (p.vy > TERMINAL) p.vy = TERMINAL;
+
+  // conveyor influence: apply belt velocity additively when grounded on belt
+  let beltAdd = 0;
+  if (p.onGround && p.beltVx !== 0){
+    beltAdd = p.beltVx;
+  }
+
+  const wasGround = p.onGround;
+  // ----- horizontal move + collide -----
+  p.onGround = false;
+  let moveX = (p.vx + beltAdd) * dt;
+  p.x += moveX;
+  for (const s of solids){
+    const r = {x:p.x,y:p.y,w:p.w,h:p.h};
+    if (aabb(r,s)){
+      if (moveX > 0){ p.x = s.x - p.w; }
+      else if (moveX < 0){ p.x = s.x + s.w; }
+      // pushing crates handled separately
+      p.vx = (moveX>0? Math.min(p.vx,0): Math.max(p.vx,0));
+    }
+  }
+  // crate pushing: check crates as solids and push them
+  for (const cr of level.crates){
+    const r = {x:p.x,y:p.y,w:p.w,h:p.h};
+    if (aabb(r,cr)){
+      const holding = down(sc.act);
+      // push if moving into it
+      if (moveX > 0 && p.x + p.w > cr.x){
+        const pushAmt = (p.x+p.w) - cr.x;
+        const speed = holding ? 0.9 : 0.55;
+        cr.x += pushAmt * speed;
+        cr.vx = p.vx * speed;
+        p.x = cr.x - p.w;
+        p.pose = 'push';
+      } else if (moveX < 0 && p.x < cr.x + cr.w){
+        const pushAmt = (cr.x+cr.w) - p.x;
+        const speed = holding ? 0.9 : 0.55;
+        cr.x -= pushAmt * speed;
+        cr.vx = p.vx * speed;
+        p.x = cr.x + cr.w;
+        p.pose = 'push';
+      }
+    }
+  }
+
+  // ----- vertical move + collide -----
+  p.beltVx = 0;
+  let moveY = p.vy * dt;
+  p.y += moveY;
+  for (const s of solids){
+    const r = {x:p.x,y:p.y,w:p.w,h:p.h};
+    if (aabb(r,s)){
+      if (moveY > 0){
+        p.y = s.y - p.h;
+        if (!wasGround && p.vy > 300){ Sound.land(); spark(p.x+p.w/2, p.y+p.h, 4, '#ffd24d'); steamPuff(p.x+p.w/2,p.y+p.h,2); }
+        p.vy = 0; p.onGround = true; p.coyote = COYOTE;
+        if (s.kind==='belt' && s.belt){ p.beltVx = s.belt.dir * s.belt.speed; }
+        if (s.kind==='crusherhead' && s.crusher && s.crusher.down && s.crusher.pos>4){
+          // crushed from above (rare) — treat as death
+          killPlayer(p);
+        }
+      } else if (moveY < 0){
+        p.y = s.y + s.h; p.vy = 0;
+      }
+    }
+  }
+  // stand on crates
+  for (const cr of level.crates){
+    const r = {x:p.x,y:p.y,w:p.w,h:p.h};
+    if (aabb(r,cr)){
+      if (moveY > 0 && (p.y + p.h - moveY) <= cr.y + 6){
+        p.y = cr.y - p.h; p.vy = 0; p.onGround = true; p.coyote = COYOTE;
+      } else if (moveY < 0){
+        p.y = cr.y + cr.h; p.vy = 0;
+      }
+    }
+  }
+
+  if (p.onGround) p.coyote = COYOTE; else p.coyote -= dt;
+
+  // fall out of world
+  if (p.y > level.h + 80) killPlayer(p);
+
+  // ---- animation pose ----
+  if (p.pose !== 'push'){
+    if (!p.onGround){ p.pose = p.vy < 0 ? 'jump' : 'fall'; }
+    else if (Math.abs(p.vx) > 25) p.pose = 'run';
+    else p.pose = 'idle';
+  }
+  p.animT += dt;
+  if (p.pose==='run'){ p.frame = Math.floor(p.animT*12) % 6; }
+  else p.frame = Math.floor(p.animT*8) & 7;
+  // idle bob
+  p.bob = (p.pose==='idle') ? Math.sin(p.animT*3)*0.6 : 0;
+  // blink
+  p.blinkT -= dt;
+  if (p.blinkT <= 0){ p.blink = !p.blink; p.blinkT = p.blink ? 0.12 : rnd(2,4.5); }
+}
+
+function killPlayer(p){
+  if (p.dead) return;
+  p.dead = true;
+  Sound.death();
+  spark(p.x+p.w/2, p.y+p.h/2, 18, p.pal.body);
+  oilSplat(p.x+p.w/2, p.y+p.h/2);
+  addShake(10);
+}
+
+function respawnFromCheckpoint(){
+  // find latest active checkpoint -> respawn both there; else level spawns
+  let cp = null;
+  for (const c of level.checkpoints){ if (c.active) cp = c; }
+  for (const p of players){
+    if (cp){ p.x = cp.x; p.y = cp.y - p.h - 2; p.spawnX=p.x; p.spawnY=p.y; }
+    p.respawn();
+  }
+}
+
+// ============================================================ HAZARD / MECH UPDATE
+function updateMechanisms(dt){
+  // ---- buttons: pressed if a player OR crate overlaps ----
+  for (const bt of level.buttons){
+    let press = false;
+    const bz = {x:bt.x, y:bt.y-6, w:bt.w, h:bt.h+10};
+    for (const p of players){ if (!p.dead && aabb({x:p.x,y:p.y,w:p.w,h:p.h}, bz)) press = true; }
+    for (const cr of level.crates){ if (aabb(cr, bz)) press = true; }
+    bt.pressed = press;
+    if (bt.pressed && !bt.lastPressed) Sound.button();
+    bt.lastPressed = bt.pressed;
+  }
+  // ---- apply button targets ----
+  // gates
+  for (const g of level.gates){
+    let open = false;
+    for (const bt of level.buttons){ if (bt.target === g.id && bt.pressed) open = true; }
+    g.openTarget = open ? 1 : 0;
+    const prev = g.open;
+    g.open = lerp(g.open, g.openTarget, clamp(dt*4,0,1));
+    if (Math.abs(g.open - g.openTarget) > 0.01 && Math.abs(g.open-prev) > 0.002 && Math.random()<0.04) Sound.whir();
+  }
+  // bridges
+  for (const b of level.bridges){
+    let ext = false;
+    for (const bt of level.buttons){ if (bt.target === 'bridge:'+b.id && bt.pressed) ext = true; }
+    const tgt = ext ? 1 : 0;
+    const prev = b.ext;
+    b.ext = lerp(b.ext, tgt, clamp(dt*3.5,0,1));
+    if (Math.abs(b.ext-prev) > 0.01 && Math.random()<0.05) Sound.whir();
+  }
+  // crusher pause flags
+  for (const c of level.crushers){
+    if (!c.id) continue;
+    let pause = false;
+    for (const bt of level.buttons){ if (bt.target === 'pause:'+c.id && bt.pressed) pause = true; }
+    c.paused = pause;
+  }
+  // ---- crushers motion ----
+  for (const c of level.crushers){
+    if (c.t === undefined) c.t = (c.phase||0)*c.period;
+    if (!c.paused){
+      c.t += dt;
+    }
+    const phase = (c.t % c.period) / c.period;
+    // slam down quickly in first 25%, hold, retract slowly
+    let target;
+    if (phase < 0.22){ target = (phase/0.22); }       // descending fast
+    else if (phase < 0.42){ target = 1; }              // hold down
+    else { target = 1 - (phase-0.42)/0.58; }           // retract
+    const newPos = c.range * clamp(target,0,1);
+    const wasDown = c.down;
+    c.down = (phase >= 0.18 && phase < 0.24);
+    if (c.down && !wasDown){ Sound.crusher(); addShake(8); const fx=c.x+c.w/2; spark(fx, c.y+c.range+c.h, 12,'#ffb347'); steamPuff(fx, c.y+c.range+c.h, 5); }
+    c.pos = newPos;
+  }
+  // ---- lasers ----
+  for (const ls of level.lasers){
+    ls.pos += dt;
+    if (ls.blink){ ls.blinkT = (ls.blinkT||0) + dt; }
+    if (ls.kind==='v'){
+      // beam emitter moves vertically along sweep; the beam is horizontal
+      ls.cur = ls.base + (Math.sin(ls.pos*ls.speed)*0.5+0.5)*ls.range;
+    }
+    if (Math.random()<0.02) Sound.laser();
+  }
+  // ---- steam vents ----
+  for (const v of level.steamVents){
+    v.t -= dt;
+    if (v.t <= 0){ v.t = v.period; steamPuff(v.x, v.y, 6); Sound.steam(); }
+  }
+  // ---- crate physics (gravity + settle) ----
+  const solids = collectSolids();
+  for (const cr of level.crates){
+    cr.vy += GRAV*dt;
+    if (cr.vy > TERMINAL) cr.vy = TERMINAL;
+    cr.vx *= 0.86;
+    if (Math.abs(cr.vx)<2) cr.vx=0;
+    // horizontal
+    cr.x += cr.vx*dt;
+    for (const s of solids){
+      if (s.crusher) continue;
+      if (aabb(cr,s)){
+        if (cr.vx>0) cr.x = s.x - cr.w; else if (cr.vx<0) cr.x = s.x + s.w;
+        cr.vx = 0;
+      }
+    }
+    // belt influence on crate
+    let beltAdd = 0;
+    // vertical
+    cr.y += cr.vy*dt;
+    cr.onGround = false;
+    for (const s of solids){
+      if (s.crusher) continue;
+      if (aabb(cr,s)){
+        if (cr.vy>0){ cr.y = s.y - cr.h; cr.vy=0; cr.onGround=true; if (s.belt) beltAdd = s.belt.dir*s.belt.speed*0.5; }
+        else if (cr.vy<0){ cr.y = s.y + s.h; cr.vy=0; }
+      }
+    }
+    // crate on belt drifts
+    if (cr.onGround && beltAdd){ cr.x += beltAdd*dt; }
+    // crate-crate stacking
+    for (const o of level.crates){
+      if (o===cr) continue;
+      if (aabb(cr,o)){
+        if (cr.vy>0 && cr.y < o.y){ cr.y = o.y - cr.h; cr.vy=0; cr.onGround=true; }
+      }
+    }
+    if (cr.y > level.h + 200){ cr.x=cr.restX; cr.y=cr.restY; cr.vx=0; cr.vy=0; }
+  }
+}
+
+// hazard collision checks against players (after movement)
+function checkHazards(){
+  let anyDead = false;
+  for (const p of players){
+    if (p.dead){ anyDead = true; continue; }
+    const pr = {x:p.x+3,y:p.y+3,w:p.w-6,h:p.h-6};
+    // lasers
+    for (const ls of level.lasers){
+      if (!ls.on) continue;
+      let beam=null;
+      if (ls.kind==='v'){
+        const y = ls.cur!=null?ls.cur:ls.base;
+        beam = {x:ls.x-3, y:y-3, w:6, h:ls.y2-ls.y1};   // vertical beam segment at x, spanning
+        // actually vertical beam = vertical line at x from y1..y2
+        beam = {x:ls.x-3, y:ls.y1, w:6, h:ls.y2-ls.y1};
+      } else {
+        // horizontal beam at y spanning x1..x2; blink on/off
+        let active=true;
+        if (ls.blink){ active = (Math.sin(ls.blinkT*ls.speed*2.2) > -0.2); }
+        if (!active){ continue; }
+        beam = {x:ls.x1, y:ls.y-3, w:ls.x2-ls.x1, h:6};
+      }
+      if (beam && aabb(pr,beam)){ killPlayer(p); anyDead=true; }
+    }
+    // crusher heads hitting player from above (descending)
+    for (const c of level.crushers){
+      const head = {x:c.x, y:c.y+c.pos, w:c.w, h:c.h};
+      const danger = {x:c.x, y:c.y+c.pos+c.h-6, w:c.w, h:14};
+      // crushed if player overlaps the lower face while crusher descending/down and player is below head bottom region
+      if (c.down && aabb(pr, {x:c.x+2,y:c.y+c.pos,w:c.w-4,h:c.range+c.h})){
+        // only if player is within the strike column and near bottom
+        if (p.y+p.h > c.y+c.pos+ c.h - 10 || (c.pos>c.range*0.6)){
+          killPlayer(p); anyDead=true;
+        }
+      }
+    }
+    // hazard gears (rotating edges)
+    for (const g of level.gears){
+      if (!g.hazard) continue;
+      const dx = (p.x+p.w/2) - g.x, dy=(p.y+p.h/2)-g.y;
+      const d = Math.hypot(dx,dy);
+      if (d < g.r - 4){ killPlayer(p); anyDead=true; }
+    }
+  }
+  return anyDead;
+}
+
+// ============================================================ COG + EXIT + CHECKPOINT
+function updatePickupsAndExit(){
+  for (const cg of level.cogs){
+    if (cg.taken) continue;
+    for (const p of players){
+      if (p.dead) continue;
+      const d = Math.hypot((p.x+p.w/2)-cg.x, (p.y+p.h/2)-cg.y);
+      if (d < 26){ cg.taken=true; State.cogs++; Sound.cog(); spark(cg.x,cg.y,8,'#ffe27a'); }
+    }
+  }
+  // checkpoints
+  for (const cp of level.checkpoints){
+    for (const p of players){
+      if (p.dead) continue;
+      if (aabb({x:p.x,y:p.y,w:p.w,h:p.h}, cp) && !cp.active){
+        // activate this and all earlier in array order up to it
+        cp.active = true; Sound.button();
+        spark(cp.x+cp.w/2, cp.y, 8, '#5dff9a');
+        // set spawn for both players to this checkpoint
+        for (const pl of players){ pl.spawnX = cp.x; pl.spawnY = cp.y - pl.h - 2; }
+      }
+    }
+  }
+  // exit: lit when BOTH players overlap exit
+  let bothAtExit = true;
+  let anyAtExit=false;
+  const ex = level.exit;
+  for (const p of players){
+    const at = !p.dead && aabb({x:p.x,y:p.y,w:p.w,h:p.h}, ex);
+    p.atExit = at;
+    if (at) anyAtExit=true;
+    if (!at) bothAtExit=false;
+  }
+  level.exit.lit = anyAtExit;
+  if (bothAtExit && !players[0].dead && !players[1].dead){
+    // level clear
+    State.mode = 'levelclear';
+    State.clearTimer = 0;
+    Sound.levelWin();
+  }
+}
+
+// ============================================================ MAIN UPDATE
+function update(dt){
+  levelTime += dt;
+  Sound.bg(dt, State.mode==='play');
+
+  updateMechanisms(dt);
+  const solids = collectSolids();
+  for (const p of players){
+    p.pose = p.pose==='push' ? 'idle' : p.pose; // reset push each frame (set again if pushing)
+  }
+  for (const p of players) updatePlayer(p, dt, solids);
+  const anyDead = checkHazards();
+  updatePickupsAndExit();
+  updateParticles(dt);
+
+  // both must survive; if any dead, brief delay then respawn from checkpoint
+  if (players[0].dead || players[1].dead){
+    State._deathT = (State._deathT||0) + dt;
+    if (State._deathT > 0.7){
+      State._deathT = 0;
+      State.lives--;
+      if (State.lives < 0){
+        State.mode = 'gameover';
+      } else {
+        respawnFromCheckpoint();
+      }
+    }
+  } else {
+    State._deathT = 0;
+  }
+
+  // camera framing both players
+  let cx = (players[0].x + players[1].x)/2 + players[0].w/2;
+  let cy = (players[0].y + players[1].y)/2 + players[0].h/2;
+  let targetX = cx - VW/2;
+  let targetY = cy - VH/2;
+  targetX = clamp(targetX, 0, Math.max(0, level.w - VW));
+  targetY = clamp(targetY, 0, Math.max(0, level.h - VH));
+  cam.x = lerp(cam.x, targetX, clamp(dt*5,0,1));
+  cam.y = lerp(cam.y, targetY, clamp(dt*5,0,1));
+  if (cam.shake > 0){ cam.shake = Math.max(0, cam.shake - dt*40); }
+}
+
+// ============================================================ RENDERING
+let bgGearAngle = 0;
+function drawBackground(){
+  // base gradient
+  const grad = ctx.createLinearGradient(0,0,0,VH);
+  grad.addColorStop(0,'#10191e');
+  grad.addColorStop(0.6,'#0c1316');
+  grad.addColorStop(1,'#070d0f');
+  ctx.fillStyle = grad; ctx.fillRect(0,0,VW,VH);
+
+  bgGearAngle += 0.0; // updated in render with dt outside; placeholder
+
+  // ---- parallax layer 1 (far): huge slow gears + pipes ----
+  ctx.save();
+  const p1 = 0.2;
+  const offx1 = -(cam.x*p1)%400, offy1 = -(cam.y*p1);
+  ctx.globalAlpha = 0.5;
+  for (let gx=-1; gx*400 < VW+400; gx++){
+    const bx = gx*400 + (offx1%400) + 200;
+    drawBigGear(bx, 140+offy1*0.5, 110, bgGearAngle*0.3, '#16242b','#0e191e');
+    drawBigGear(bx+220, 360+offy1*0.5, 80, -bgGearAngle*0.4, '#13202600','#0d1418');
+  }
+  ctx.globalAlpha = 1;
+  // pipes far
+  ctx.strokeStyle = '#16242b'; ctx.lineWidth = 26; ctx.globalAlpha=0.5;
+  for (let i=0;i<5;i++){
+    const py = (i*130 + offy1*0.4) % (VH+130) - 60;
+    ctx.beginPath(); ctx.moveTo(0,py); ctx.lineTo(VW,py-20); ctx.stroke();
+  }
+  ctx.globalAlpha=1;
+  ctx.restore();
+
+  // ---- parallax layer 2 (mid): gears, warning lights, vertical pipes ----
+  ctx.save();
+  const p2 = 0.45;
+  const offx2 = -(cam.x*p2), offy2 = -(cam.y*p2);
+  ctx.globalAlpha = 0.85;
+  // vertical pipes
+  ctx.strokeStyle = '#1d2f37'; ctx.lineWidth = 18;
+  for (let i=-1;i< Math.ceil(VW/180)+2;i++){
+    const px = i*180 + (offx2%180);
+    ctx.beginPath(); ctx.moveTo(px,0); ctx.lineTo(px,VH); ctx.stroke();
+    // joints
+    ctx.fillStyle='#243b45';
+    for (let j=0;j<VH;j+=120){ ctx.fillRect(px-13, j + (offy2%120), 26, 10); }
+  }
+  // mid gears
+  for (let i=0;i<4;i++){
+    const gx = (i*300 + offx2*1.0) % (VW+300) - 60;
+    drawBigGear(gx, 200 + (i%2)*180 + offy2, 55, (i%2?-1:1)*bgGearAngle, '#26414c','#1a2c34');
+  }
+  // warning lights (blink)
+  const blink = (Math.floor(levelTime*2)%2)===0;
+  ctx.globalAlpha = blink?0.9:0.3;
+  for (let i=0;i<6;i++){
+    const lx = (i*200 + offx2) % (VW+200) - 50;
+    const ly = 80 + (i%3)*150 + offy2;
+    ctx.fillStyle = '#ff6a3c';
+    ctx.beginPath(); ctx.arc(lx,ly,5,0,Math.PI*2); ctx.fill();
+    ctx.globalAlpha *= 0.4;
+    ctx.beginPath(); ctx.arc(lx,ly,10,0,Math.PI*2); ctx.fill();
+    ctx.globalAlpha = blink?0.9:0.3;
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  // ---- layer 3 (near, subtle): grime vignette handled later ----
+}
+
+function drawBigGear(cx,cy,r,ang,fill,teeth){
+  ctx.save();
+  ctx.translate(cx,cy); ctx.rotate(ang);
+  const n = Math.max(8, Math.floor(r/6));
+  ctx.fillStyle = teeth;
+  for (let i=0;i<n;i++){
+    const a = i/n*Math.PI*2;
+    ctx.save(); ctx.rotate(a);
+    ctx.fillRect(-r*0.12, -r-r*0.12, r*0.24, r*0.22);
+    ctx.restore();
+  }
+  ctx.fillStyle = fill;
+  ctx.beginPath(); ctx.arc(0,0,r,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle = teeth;
+  ctx.beginPath(); ctx.arc(0,0,r*0.55,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle = fill;
+  ctx.beginPath(); ctx.arc(0,0,r*0.22,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+function drawSolid(s){
+  const x = s.x - cam.x, y = s.y - cam.y;
+  // iron plate
+  ctx.fillStyle = '#2c3b41';
+  ctx.fillRect(x, y, s.w, s.h);
+  // top edge highlight (brass)
+  ctx.fillStyle = '#5a4a28';
+  ctx.fillRect(x, y, s.w, 4);
+  ctx.fillStyle = '#caa14e';
+  ctx.fillRect(x, y, s.w, 2);
+  // bottom shade
+  ctx.fillStyle = '#1a2429';
+  ctx.fillRect(x, y+s.h-4, s.w, 4);
+  // rivets
+  ctx.fillStyle = '#475c64';
+  for (let i=8;i<s.w-6;i+=28){
+    ctx.fillRect(x+i, y+8, 3,3);
+    ctx.fillRect(x+i, y+s.h-12, 3,3);
+  }
+  // panel lines
+  ctx.strokeStyle = 'rgba(0,0,0,0.25)'; ctx.lineWidth=1;
+  for (let i=40;i<s.w;i+=40){ ctx.beginPath(); ctx.moveTo(x+i,y+5); ctx.lineTo(x+i,y+s.h-5); ctx.stroke(); }
+}
+
+function drawBelt(b){
+  const x=b.x-cam.x, y=b.y-cam.y;
+  ctx.fillStyle='#21302f'; ctx.fillRect(x,y,b.w,b.h);
+  // moving treads
+  const t = (levelTime * b.speed * b.dir) % 24;
+  ctx.fillStyle='#3d5a54';
+  for (let i=-24;i<b.w+24;i+=24){
+    const seg = ((i + t) % (b.w+48));
+    ctx.fillRect(x + ((i+t)%(b.w))-((b.dir<0)?24:0), y+4, 14, b.h-8);
+  }
+  // simpler: arrows
+  ctx.fillStyle='#ffd24d'; ctx.globalAlpha=0.8;
+  const ar = (levelTime*60*b.dir)% 30;
+  for (let i=0;i<b.w;i+=30){
+    let ax = x + ((i + ar) % b.w);
+    if (ax < x) ax += b.w;
+    ctx.beginPath();
+    if (b.dir>0){ ctx.moveTo(ax,y+b.h/2-5); ctx.lineTo(ax+8,y+b.h/2); ctx.lineTo(ax,y+b.h/2+5); }
+    else { ctx.moveTo(ax+8,y+b.h/2-5); ctx.lineTo(ax,y+b.h/2); ctx.lineTo(ax+8,y+b.h/2+5); }
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+  // rollers
+  ctx.fillStyle='#0e1816'; ctx.fillRect(x,y+b.h-3,b.w,3);
+  ctx.fillStyle='#caa14e'; ctx.fillRect(x,y,b.w,2);
+}
+
+function drawCrusher(c){
+  const x=c.x-cam.x;
+  // shaft
+  ctx.fillStyle='#1a2429';
+  ctx.fillRect(x+c.w/2-6, c.y-cam.y-100, 12, c.pos+ c.h*0.5 +100);
+  // warning stripes danger zone
+  const zoneY = c.y-cam.y;
+  ctx.save();
+  ctx.globalAlpha = 0.22 + (c.down?0.25:0);
+  ctx.fillStyle = c.paused? '#3a6e3a' : '#aa3a2a';
+  ctx.fillRect(x, zoneY, c.w, c.range + c.h);
+  ctx.restore();
+  // head block
+  const hy = c.y + c.pos - cam.y;
+  ctx.fillStyle = c.paused ? '#3a7a4a' : '#7a3326';
+  ctx.fillRect(x, hy, c.w, c.h);
+  ctx.fillStyle = c.paused ? '#5dff9a' : '#c95a3a';
+  ctx.fillRect(x, hy, c.w, 5);
+  // yellow-black stripes on head bottom
+  for (let i=0;i<c.w;i+=14){
+    ctx.fillStyle = (Math.floor(i/14)%2)? '#1a1a10':'#ffd024';
+    ctx.fillRect(x+i, hy+c.h-7, 14, 7);
+  }
+  // rivets
+  ctx.fillStyle='#caa14e';
+  ctx.fillRect(x+6,hy+8,4,4); ctx.fillRect(x+c.w-10,hy+8,4,4);
+}
+
+function drawLaser(ls){
+  if (!ls.on) return;
+  if (ls.kind==='v'){
+    const x = ls.x - cam.x;
+    const y1 = ls.y1 - cam.y, y2 = ls.y2 - cam.y;
+    drawBeamLine(x, y1, x, y2, true);
+    // emitters
+    ctx.fillStyle='#3a4a52'; ctx.fillRect(x-7,y1-10,14,12); ctx.fillRect(x-7,y2-2,14,12);
+  } else {
+    let active=true;
+    if (ls.blink){ active = (Math.sin((ls.blinkT||0)*ls.speed*2.2) > -0.2); }
+    const x1=ls.x1-cam.x, x2=ls.x2-cam.x, y=ls.y-cam.y;
+    ctx.fillStyle='#3a4a52'; ctx.fillRect(x1-12,y-7,12,14); ctx.fillRect(x2,y-7,12,14);
+    if (active) drawBeamLine(x1,y,x2,y,false);
+  }
+}
+function drawBeamLine(x1,y1,x2,y2,vert){
+  const pulse = 0.6 + Math.sin(levelTime*20)*0.4;
+  ctx.save();
+  ctx.globalAlpha = 0.25*pulse;
+  ctx.strokeStyle='#ff3a3a'; ctx.lineWidth=10;
+  ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+  ctx.globalAlpha = 0.9;
+  ctx.strokeStyle='#ff6a6a'; ctx.lineWidth=3;
+  ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle='#ffd0d0'; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke();
+  ctx.restore();
+  // sparks at endpoints occasionally
+  if (Math.random()<0.1) spark(x1+cam.x, y1+cam.y, 2, '#ff8a6a');
+}
+
+function drawHazardGear(g){
+  const x=g.x-cam.x, y=g.y-cam.y;
+  const ang = levelTime * g.spin * 2;
+  drawBigGear(x,y,g.r, ang, g.hazard?'#5a2a1e':'#3a4a52', g.hazard?'#aa4a2e':'#26414c');
+  if (g.hazard){
+    // glowing red rim
+    ctx.save(); ctx.globalAlpha=0.5+Math.sin(levelTime*6)*0.2;
+    ctx.strokeStyle='#ff5a3c'; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.arc(x,y,g.r-2,0,Math.PI*2); ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawGate(g){
+  const x=g.x-cam.x;
+  const yoff = g.h*g.open;
+  const y = g.y - cam.y + yoff;
+  const h = g.h - yoff;
+  if (h<=1) return;
+  ctx.fillStyle='#2a3a42'; ctx.fillRect(x,y,g.w,h);
+  // bars
+  ctx.fillStyle='#caa14e';
+  for (let i=4;i<h;i+=14){ ctx.fillRect(x+3,y+i,g.w-6,4); }
+  ctx.fillStyle='#1a2429'; ctx.fillRect(x,y,3,h); ctx.fillRect(x+g.w-3,y,3,h);
+  // frame top
+  ctx.fillStyle='#3a4a52'; ctx.fillRect(x-4, g.y-cam.y-6, g.w+8, 8);
+}
+
+function drawBridge(b){
+  if (b.ext < 0.05) {
+    // base post
+    ctx.fillStyle='#1a2429'; ctx.fillRect(b.x-cam.x-4, b.y-cam.y, 8, 16);
+    return;
+  }
+  const x=b.x-cam.x, y=b.y-cam.y;
+  const w = b.w*b.ext;
+  // segmented plank bridge
+  ctx.fillStyle='#3a2e18'; ctx.fillRect(x,y,w,b.h);
+  ctx.fillStyle='#5a4a28';
+  for (let i=0;i<w;i+=18){ ctx.fillRect(x+i,y,2,b.h); }
+  ctx.fillStyle='#caa14e'; ctx.fillRect(x,y,w,2);
+  ctx.fillStyle='#1a1208'; ctx.fillRect(x,y+b.h-2,w,2);
+}
+
+function drawButton(bt){
+  const x=bt.x-cam.x, y=bt.y-cam.y;
+  // base
+  ctx.fillStyle='#1a2429'; ctx.fillRect(x-2,y+bt.h-6,bt.w+4,8);
+  // pad
+  const dy = bt.pressed?4:0;
+  ctx.fillStyle = bt.pressed?'#5dff9a':'#caa14e';
+  ctx.fillRect(x, y+dy, bt.w, bt.h-dy);
+  ctx.fillStyle = bt.pressed?'#2a7a4a':'#7a5a18';
+  ctx.fillRect(x, y+bt.h-3, bt.w, 3);
+  // glow
+  ctx.save(); ctx.globalAlpha=0.4+Math.sin(levelTime*5)*0.2;
+  ctx.fillStyle = bt.pressed?'#5dff9a':'#ffd24d';
+  ctx.fillRect(x-3,y+dy-3,bt.w+6,3);
+  ctx.restore();
+}
+
+function drawCrate(cr){
+  const x=cr.x-cam.x, y=cr.y-cam.y;
+  ctx.fillStyle='#5a3e1c'; ctx.fillRect(x,y,cr.w,cr.h);
+  ctx.fillStyle='#7a5628'; ctx.fillRect(x+2,y+2,cr.w-4,cr.h-4);
+  ctx.fillStyle='#3a2812';
+  ctx.fillRect(x,y,cr.w,3); ctx.fillRect(x,y+cr.h-3,cr.w,3);
+  ctx.fillRect(x,y,3,cr.h); ctx.fillRect(x+cr.w-3,y,3,cr.h);
+  // metal cross brace
+  ctx.strokeStyle='#caa14e'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(x+3,y+3); ctx.lineTo(x+cr.w-3,y+cr.h-3);
+  ctx.moveTo(x+cr.w-3,y+3); ctx.lineTo(x+3,y+cr.h-3); ctx.stroke();
+  // bolts
+  ctx.fillStyle='#caa14e';
+  ctx.fillRect(x+4,y+4,3,3); ctx.fillRect(x+cr.w-7,y+4,3,3);
+  ctx.fillRect(x+4,y+cr.h-7,3,3); ctx.fillRect(x+cr.w-7,y+cr.h-7,3,3);
+}
+
+function drawCog(cg){
+  if (cg.taken) return;
+  const x=cg.x-cam.x, y=cg.y-cam.y + Math.sin(levelTime*3+cg.x)*3;
+  const ang = levelTime*2 + cg.x;
+  ctx.save(); ctx.translate(x,y); ctx.rotate(ang);
+  ctx.fillStyle='#caa14e';
+  for (let i=0;i<8;i++){ ctx.save(); ctx.rotate(i/8*Math.PI*2); ctx.fillRect(-3,-12,6,6); ctx.restore(); }
+  ctx.beginPath(); ctx.arc(0,0,8,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='#7a5a18'; ctx.beginPath(); ctx.arc(0,0,3,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+  // glow
+  ctx.save(); ctx.globalAlpha=0.3+Math.sin(levelTime*5)*0.15;
+  ctx.fillStyle='#ffe27a'; ctx.beginPath(); ctx.arc(x,y,16,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+function drawCheckpoint(cp){
+  const x=cp.x-cam.x, y=cp.y-cam.y;
+  // pole
+  ctx.fillStyle='#1a2429'; ctx.fillRect(x+cp.w/2-2, y-40, 4, 40);
+  // flag
+  ctx.fillStyle = cp.active?'#5dff9a':'#5a6a72';
+  ctx.beginPath(); ctx.moveTo(x+cp.w/2+2,y-40); ctx.lineTo(x+cp.w/2+22,y-32); ctx.lineTo(x+cp.w/2+2,y-24); ctx.closePath(); ctx.fill();
+  if (cp.active){ ctx.save(); ctx.globalAlpha=0.4+Math.sin(levelTime*5)*0.2; ctx.fillStyle='#5dff9a'; ctx.beginPath(); ctx.arc(x+cp.w/2,y-32,8,0,Math.PI*2); ctx.fill(); ctx.restore(); }
+}
+
+function drawExit(ex){
+  const x=ex.x-cam.x, y=ex.y-cam.y;
+  // frame
+  ctx.fillStyle='#1a2429'; ctx.fillRect(x-6,y-6,ex.w+12,ex.h+6);
+  // door
+  ctx.fillStyle = ex.lit?'#2a5a3a':'#2a3a42';
+  ctx.fillRect(x,y,ex.w,ex.h);
+  // glowing EXIT sign
+  ctx.save();
+  ctx.globalAlpha = ex.lit? (0.7+Math.sin(levelTime*6)*0.3) : 0.5;
+  ctx.fillStyle = ex.lit? '#5dff9a' : '#ff6a3c';
+  ctx.fillRect(x+4,y+6,ex.w-8,12);
+  ctx.fillStyle='#0a0d10'; ctx.font='bold 10px Courier New'; ctx.textAlign='center';
+  ctx.fillText('EXIT', x+ex.w/2, y+15);
+  ctx.restore();
+  // arrows / lights
+  ctx.fillStyle = ex.lit?'#5dff9a':'#3a4a52';
+  for (let i=0;i<3;i++){ ctx.fillRect(x+6+i*((ex.w-12)/3), y+ex.h-16, (ex.w-18)/3, 6); }
+  // brass trim
+  ctx.fillStyle='#caa14e'; ctx.fillRect(x-6,y-6,ex.w+12,3);
+}
+
+function drawSteamVent(v){
+  const x=v.x-cam.x, y=v.y-cam.y;
+  ctx.fillStyle='#1a2429'; ctx.fillRect(x-8,y-4,16,8);
+  ctx.fillStyle='#3a4a52'; ctx.fillRect(x-6,y-6,12,4);
+}
+
+function render(){
+  drawBackground();
+  if (!level) return;
+  ctx.save();
+  // screen shake offset (camera already accounts world; add jitter)
+  let sx=0, sy=0;
+  if (cam.shake>0){ sx = rnd(-cam.shake,cam.shake); sy = rnd(-cam.shake,cam.shake); }
+  ctx.translate(sx,sy);
+
+  // world draw order
+  for (const g of level.gears) drawHazardGear(g);
+  for (const v of level.steamVents) drawSteamVent(v);
+  for (const s of level.solids) drawSolid(s);
+  for (const b of level.belts) drawBelt(b);
+  for (const b of level.bridges) drawBridge(b);
+  for (const g of level.gates) drawGate(g);
+  for (const cp of level.checkpoints) drawCheckpoint(cp);
+  drawExit(level.exit);
+  for (const cr of level.crates) drawCrate(cr);
+  for (const bt of level.buttons) drawButton(bt);
+  for (const cg of level.cogs) drawCog(cg);
+  for (const c of level.crushers) drawCrusher(c);
+  for (const ls of level.lasers) drawLaser(ls);
+
+  // players
+  for (const p of players){
+    if (p.dead) continue;
+    drawRobot(ctx, p.x - cam.x, p.y - cam.y, p.w, p.h, p.facing, p.pose, p.frame, p.pal, p.blink, p.bob);
+    // tether line between players when close (co-op vibe)
+  }
+  // co-op tether
+  if (!players[0].dead && !players[1].dead){
+    const a=players[0], b=players[1];
+    const d = Math.hypot(a.x-b.x, a.y-b.y);
+    if (d < 220){
+      ctx.save(); ctx.globalAlpha = clamp(1-d/220,0,0.5);
+      ctx.strokeStyle='#caa14e'; ctx.lineWidth=2; ctx.setLineDash([4,6]);
+      ctx.beginPath(); ctx.moveTo(a.x-cam.x+a.w/2,a.y-cam.y+a.h/2); ctx.lineTo(b.x-cam.x+b.w/2,b.y-cam.y+b.h/2); ctx.stroke();
+      ctx.setLineDash([]); ctx.restore();
+    }
+  }
+
+  drawParticles(cam);
+  ctx.restore();
+
+  // vignette
+  const vg = ctx.createRadialGradient(VW/2,VH/2,VH*0.3, VW/2,VH/2,VH*0.8);
+  vg.addColorStop(0,'rgba(0,0,0,0)');
+  vg.addColorStop(1,'rgba(0,0,0,0.55)');
+  ctx.fillStyle=vg; ctx.fillRect(0,0,VW,VH);
+
+  drawHUD();
+}
+
+function drawHUD(){
+  ctx.save();
+  // top bar
+  ctx.fillStyle='rgba(10,13,16,0.7)'; ctx.fillRect(0,0,VW,40);
+  ctx.fillStyle='#caa14e'; ctx.fillRect(0,40,VW,2);
+  ctx.textAlign='left'; ctx.textBaseline='middle';
+  ctx.font='bold 16px Courier New';
+  // cog icon
+  ctx.fillStyle='#ffe27a';
+  ctx.save(); ctx.translate(24,20); ctx.rotate(levelTime*1.5);
+  for (let i=0;i<8;i++){ ctx.save(); ctx.rotate(i/8*Math.PI*2); ctx.fillRect(-2,-9,4,4); ctx.restore(); }
+  ctx.beginPath(); ctx.arc(0,0,6,0,Math.PI*2); ctx.fill(); ctx.restore();
+  ctx.fillStyle='#ffe27a';
+  ctx.fillText(State.cogs+' / '+State.totalCogs, 38, 21);
+
+  ctx.textAlign='center';
+  ctx.fillStyle='#cdd6da';
+  ctx.fillText('LEVEL '+(State.levelIndex+1)+'  ·  '+level.name, VW/2, 21);
+
+  ctx.textAlign='right';
+  ctx.fillStyle='#ff8a6a';
+  let hearts='';
+  for (let i=0;i<Math.max(0,State.lives);i++) hearts+='◈ ';
+  ctx.fillText('LIVES '+hearts, VW-16, 21);
+  ctx.restore();
+}
+
+// ============================================================ SCREENS
+function drawPanel(title){
+  // dim
+  ctx.fillStyle='rgba(8,12,14,0.82)'; ctx.fillRect(0,0,VW,VH);
+}
+
+function screenStart(){
+  drawBackground();
+  drawPanel();
+  ctx.textAlign='center';
+  // big animated gears flanking title
+  drawBigGear(VW/2-230, VH/2-70, 70, levelTime, '#5a4a28','#caa14e');
+  drawBigGear(VW/2+230, VH/2-70, 70, -levelTime, '#5a4a28','#caa14e');
+  // title
+  ctx.save();
+  ctx.fillStyle='#ffd024';
+  ctx.font='bold 72px Courier New';
+  ctx.shadowColor='#aa3a2a'; ctx.shadowBlur=18;
+  ctx.fillText('GEAR WORKS', VW/2, VH/2-50);
+  ctx.shadowBlur=0;
+  ctx.fillStyle='#caa14e';
+  ctx.font='16px Courier New';
+  ctx.fillText('a two-robot factory escape', VW/2, VH/2-12);
+  ctx.restore();
+
+  // robot previews
+  drawRobot(ctx, VW/2-260, VH/2+10, 50, 64, 1, 'idle', Math.floor(levelTime*8)&7, PAL_P1, (Math.floor(levelTime*1.3)%4)===0, Math.sin(levelTime*3));
+  drawRobot(ctx, VW/2+210, VH/2+10, 50, 64, -1, 'idle', Math.floor(levelTime*8)&7, PAL_P2, (Math.floor(levelTime*1.7)%4)===0, Math.sin(levelTime*3+1));
+
+  // controls
+  ctx.font='14px Courier New';
+  ctx.fillStyle='#f2c12e'; ctx.textAlign='center';
+  ctx.fillText('PLAYER 1 (yellow)', VW/2-150, VH/2+30);
+  ctx.fillStyle='#cdd6da';
+  ctx.fillText('A / D move   W jump   S grab-push', VW/2-150, VH/2+52);
+  ctx.fillStyle='#3aa0e8';
+  ctx.fillText('PLAYER 2 (blue)', VW/2+150, VH/2+30);
+  ctx.fillStyle='#cdd6da';
+  ctx.fillText('← / → move   ↑ jump   ↓ grab-push', VW/2+150, VH/2+52);
+
+  ctx.fillStyle='#9fb0b6'; ctx.font='13px Courier New';
+  ctx.fillText('OBJECTIVE: Both robots must reach the EXIT door together.', VW/2, VH/2+92);
+  ctx.fillText('Stand on buttons, push crates, time the crushers & lasers. Cooperate!', VW/2, VH/2+112);
+
+  const pulse = 0.6+Math.sin(levelTime*4)*0.4;
+  ctx.globalAlpha=pulse;
+  ctx.fillStyle='#5dff9a'; ctx.font='bold 22px Courier New';
+  ctx.fillText('PRESS ENTER TO START', VW/2, VH/2+155);
+  ctx.globalAlpha=1;
+}
+
+function screenPause(){
+  render();
+  ctx.fillStyle='rgba(8,12,14,0.7)'; ctx.fillRect(0,0,VW,VH);
+  ctx.textAlign='center'; ctx.fillStyle='#ffd024'; ctx.font='bold 48px Courier New';
+  ctx.fillText('PAUSED', VW/2, VH/2-10);
+  ctx.fillStyle='#cdd6da'; ctx.font='16px Courier New';
+  ctx.fillText('Press P to resume  ·  R to restart level', VW/2, VH/2+30);
+}
+
+function screenLevelClear(){
+  render();
+  ctx.fillStyle='rgba(8,12,14,0.78)'; ctx.fillRect(0,0,VW,VH);
+  ctx.textAlign='center';
+  ctx.fillStyle='#5dff9a'; ctx.font='bold 52px Courier New';
+  ctx.shadowColor='#2a7a4a'; ctx.shadowBlur=16;
+  ctx.fillText('SECTOR CLEARED!', VW/2, VH/2-30);
+  ctx.shadowBlur=0;
+  ctx.fillStyle='#ffe27a'; ctx.font='20px Courier New';
+  ctx.fillText('Cogs collected: '+State.cogs, VW/2, VH/2+10);
+  const pulse=0.6+Math.sin(levelTime*4)*0.4; ctx.globalAlpha=pulse;
+  ctx.fillStyle='#cdd6da'; ctx.font='18px Courier New';
+  ctx.fillText('Press ENTER for next sector', VW/2, VH/2+55);
+  ctx.globalAlpha=1;
+}
+
+function screenGameOver(){
+  render();
+  ctx.fillStyle='rgba(20,6,6,0.8)'; ctx.fillRect(0,0,VW,VH);
+  ctx.textAlign='center';
+  ctx.fillStyle='#ff5a3c'; ctx.font='bold 60px Courier New';
+  ctx.shadowColor='#aa1a0a'; ctx.shadowBlur=18;
+  ctx.fillText('SYSTEMS DOWN', VW/2, VH/2-20);
+  ctx.shadowBlur=0;
+  ctx.fillStyle='#cdd6da'; ctx.font='18px Courier New';
+  ctx.fillText('The robots ran out of lives.', VW/2, VH/2+20);
+  const pulse=0.6+Math.sin(levelTime*4)*0.4; ctx.globalAlpha=pulse;
+  ctx.fillStyle='#ffd024'; ctx.font='bold 22px Courier New';
+  ctx.fillText('PRESS ENTER TO REBOOT', VW/2, VH/2+60);
+  ctx.globalAlpha=1;
+}
+
+function screenGameWin(){
+  drawBackground();
+  ctx.fillStyle='rgba(8,12,14,0.7)'; ctx.fillRect(0,0,VW,VH);
+  ctx.textAlign='center';
+  drawBigGear(VW/2-240, VH/2, 80, levelTime, '#5a4a28','#caa14e');
+  drawBigGear(VW/2+240, VH/2, 80, -levelTime, '#5a4a28','#caa14e');
+  ctx.fillStyle='#5dff9a'; ctx.font='bold 56px Courier New';
+  ctx.shadowColor='#2a7a4a'; ctx.shadowBlur=18;
+  ctx.fillText('ESCAPE COMPLETE!', VW/2, VH/2-40);
+  ctx.shadowBlur=0;
+  // robots celebrate
+  drawRobot(ctx, VW/2-70, VH/2-10, 50, 64, 1, 'jump', Math.floor(levelTime*8)&7, PAL_P1, false, 0);
+  drawRobot(ctx, VW/2+20, VH/2-10, 50, 64, -1, 'jump', Math.floor(levelTime*8)&7, PAL_P2, false, 0);
+  ctx.fillStyle='#ffe27a'; ctx.font='22px Courier New';
+  ctx.fillText('Total cogs: '+State.cogs, VW/2, VH/2+90);
+  const pulse=0.6+Math.sin(levelTime*4)*0.4; ctx.globalAlpha=pulse;
+  ctx.fillStyle='#cdd6da'; ctx.font='18px Courier New';
+  ctx.fillText('Press ENTER to play again', VW/2, VH/2+125);
+  ctx.globalAlpha=1;
+}
+
+// ============================================================ GLOBAL KEYS
+function handleGlobalKeys(k){
+  if (k==='m' || k==='M'){ Sound.setMuted(!Sound.isMuted()); }
+  if (State.mode==='start'){
+    if (k==='Enter' || k==='Space'){ startGame(); }
+  } else if (State.mode==='play'){
+    if (k==='p' || k==='P'){ State.mode='pause'; }
+    if (k==='r' || k==='R'){ loadLevel(State.levelIndex); State.mode='play'; }
+  } else if (State.mode==='pause'){
+    if (k==='p' || k==='P'){ State.mode='play'; }
+    if (k==='r' || k==='R'){ loadLevel(State.levelIndex); State.mode='play'; }
+  } else if (State.mode==='levelclear'){
+    if (k==='Enter' || k==='Space'){
+      State.levelIndex++;
+      if (State.levelIndex >= LEVELS.length){ State.mode='gamewin'; Sound.gameWin(); }
+      else { loadLevel(State.levelIndex); State.mode='play'; }
+    }
+  } else if (State.mode==='gameover'){
+    if (k==='Enter' || k==='Space'){ startGame(); }
+  } else if (State.mode==='gamewin'){
+    if (k==='Enter' || k==='Space'){ startGame(); }
+  }
+}
+
+// ============================================================ MAIN LOOP
+let lastT = 0;
+function frame(t){
+  if (!lastT) lastT = t;
+  let dt = (t - lastT)/1000;
+  lastT = t;
+  if (dt > 0.05) dt = 0.05;   // clamp big gaps
+  if (dt < 0) dt = 0;
+
+  bgGearAngle += dt*0.4;
+
+  // clear (full screen) then transform to virtual + letterbox
+  ctx.save();
+  ctx.setTransform(Math.min(window.devicePixelRatio||1,2),0,0,Math.min(window.devicePixelRatio||1,2),0,0);
+  ctx.fillStyle='#05080a';
+  ctx.fillRect(0,0, canvas.width, canvas.height);
+  ctx.restore();
+
+  // apply letterbox transform
+  const dpr = Math.min(window.devicePixelRatio||1,2);
+  ctx.setTransform(scale*dpr, 0, 0, scale*dpr, ox*dpr, oy*dpr);
+
+  // advance global anim clock for menus even when not playing
+  if (State.mode!=='play') levelTime += dt;
+
+  if (State.mode==='play'){
+    update(dt);
+    render();
+  } else if (State.mode==='pause'){
+    screenPause();
+  } else if (State.mode==='start'){
+    screenStart();
+  } else if (State.mode==='levelclear'){
+    screenLevelClear();
+  } else if (State.mode==='gameover'){
+    screenGameOver();
+  } else if (State.mode==='gamewin'){
+    screenGameWin();
+  }
+
+  clearJust();
+  requestAnimationFrame(frame);
+}
+
+// ============================================================ BOOT
+resize();
+loadLevel(0);
+State.mode = 'start';
+requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>

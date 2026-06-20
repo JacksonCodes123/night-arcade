@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NIGHT ARCADE · 15 Two-Player Games</title>
+<style>
+  :root{
+    --bg:#0a0a12; --bg2:#11111d; --ink:#eef0ff; --dim:#9aa0c0;
+    --line:rgba(255,255,255,.08); --card:#141426;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Helvetica,Arial,sans-serif;
+    background:
+      radial-gradient(1200px 600px at 50% -10%, #1d1d3a 0%, transparent 60%),
+      radial-gradient(900px 500px at 90% 10%, #2a1240 0%, transparent 55%),
+      radial-gradient(900px 500px at 5% 30%, #07283a 0%, transparent 55%),
+      var(--bg);
+    color:var(--ink); min-height:100vh; overflow-x:hidden;
+  }
+  .stars{position:fixed;inset:0;pointer-events:none;z-index:0}
+  header{position:relative;z-index:1;text-align:center;padding:64px 20px 26px}
+  .kicker{letter-spacing:.42em;font-size:12px;color:var(--dim);text-transform:uppercase;margin-bottom:14px}
+  h1{
+    margin:0;font-size:clamp(40px,9vw,92px);line-height:.95;font-weight:900;letter-spacing:-.02em;
+    background:linear-gradient(95deg,#7df9ff,#9b8bff 40%,#ff7bd5 75%,#ffd36e);
+    -webkit-background-clip:text;background-clip:text;color:transparent;
+    filter:drop-shadow(0 6px 30px rgba(123,200,255,.25));
+  }
+  .sub{margin:18px auto 0;max-width:640px;color:var(--dim);font-size:16px;line-height:1.6}
+  .meta{margin-top:22px;display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+  .pill{font-size:12px;color:var(--ink);background:rgba(255,255,255,.06);border:1px solid var(--line);
+    padding:7px 13px;border-radius:999px;backdrop-filter:blur(6px)}
+  main{position:relative;z-index:1;max-width:1280px;margin:0 auto;padding:30px 20px 90px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:20px}
+  .card{
+    position:relative;background:linear-gradient(180deg,#16162b,#101020);border:1px solid var(--line);
+    border-radius:18px;overflow:hidden;text-decoration:none;color:inherit;
+    transition:transform .18s ease, box-shadow .25s ease, border-color .25s ease;
+    box-shadow:0 10px 30px rgba(0,0,0,.35);
+  }
+  .card:hover{transform:translateY(-6px);border-color:rgba(255,255,255,.22);
+    box-shadow:0 22px 50px rgba(0,0,0,.55), 0 0 0 1px rgba(255,255,255,.05)}
+  .cover{display:block;width:100%;aspect-ratio:16/10;background:#000}
+  .badge2p{position:absolute;top:12px;right:12px;font-size:11px;font-weight:800;letter-spacing:.06em;
+    background:rgba(0,0,0,.45);border:1px solid rgba(255,255,255,.25);color:#fff;padding:5px 9px;border-radius:8px;backdrop-filter:blur(4px)}
+  .body{padding:15px 16px 18px}
+  .ttl{font-size:19px;font-weight:800;letter-spacing:-.01em;margin:0 0 4px;display:flex;align-items:center;gap:8px}
+  .tag{font-size:12.5px;color:var(--dim);line-height:1.45;min-height:34px}
+  .chips{margin-top:11px;display:flex;gap:7px;flex-wrap:wrap}
+  .chip{font-size:10.5px;letter-spacing:.04em;text-transform:uppercase;color:#cfd3f5;
+    background:rgba(255,255,255,.05);border:1px solid var(--line);padding:4px 8px;border-radius:6px}
+  .play{margin-top:13px;display:inline-flex;align-items:center;gap:7px;font-weight:800;font-size:13px;
+    color:#0a0a12;background:linear-gradient(90deg,#8ef0ff,#b59bff);padding:8px 13px;border-radius:9px;
+    opacity:.92;transition:opacity .2s}
+  .card:hover .play{opacity:1}
+  footer{position:relative;z-index:1;text-align:center;color:var(--dim);font-size:13px;padding:10px 20px 60px;line-height:1.7}
+  footer b{color:var(--ink)}
+  .hint{margin-top:8px;font-size:12px;color:var(--dim)}
+</style>
+</head>
+<body>
+<canvas class="stars" id="stars"></canvas>
+<header>
+  <div class="kicker">Hand-built · single file · zero dependencies</div>
+  <h1>NIGHT ARCADE</h1>
+  <p class="sub">Fifteen original <b style="color:var(--ink)">two-player</b> platformers — each with hand-drawn animated sprites, tight physics, particles, and procedural sound. Grab a friend, pick a game, share a keyboard.</p>
+  <div class="meta">
+    <span class="pill">🎮 15 games</span>
+    <span class="pill">👬 Local 2-player</span>
+    <span class="pill">🕹️ Keyboard · P1 WASD · P2 Arrows</span>
+    <span class="pill">⚡ Runs offline</span>
+  </div>
+</header>
+<main>
+  <div class="grid" id="grid"></div>
+</main>
+<footer>
+  Built overnight · <b>15 distinct mechanics</b>, no two alike.<br>
+  <span class="hint">Tip: each game shows its controls on the start screen. Press <b>M</b> to mute, <b>R</b> to restart.</span>
+</footer>
+
+<script>
+// ---- game catalog ----
+const GAMES = [
+  {slug:"neon-vex", title:"Neon Vex", icon:"⚡", tag:"Race a friend through a glowing wall-jump gauntlet of blades, spikes and trampolines.", chips:["Race","Wall-jump","Parkour"], motif:"neon", pal:{sky:["#04040a","#0a0a18"],mid:"#0e2c3a",ground:"#06121c",acc:"#19e8ff",acc2:"#ff36c8"}, p1:"#19e8ff",p2:"#ff36c8"},
+  {slug:"sprout-bros", title:"Sprout Bros", icon:"🍄", tag:"Co-op Mario-style romp: stomp critters, smash blocks, grab power-ups, reach the flag.", chips:["Co-op","Stomp","Power-ups"], motif:"hills", pal:{sky:["#5fc7ff","#bfe9ff"],mid:"#3aa14a",ground:"#7a4a23",acc:"#ffd23f",acc2:"#2db84a"}, p1:"#2db84a",p2:"#e0473a"},
+  {slug:"ember-tide", title:"Ember & Tide", icon:"🔥", tag:"Fire & water spirits cooperate through temple puzzles — each survives only their element.", chips:["Co-op","Puzzle","3 levels"], motif:"temple", pal:{sky:["#1a0f1e","#2a1320"],mid:"#3a2230",ground:"#1c1320",acc:"#ff7a2f",acc2:"#37c6ff"}, p1:"#ff7a2f",p2:"#37c6ff"},
+  {slug:"clash-arena", title:"Clash Arena", icon:"💥", tag:"Smash-style versus brawl — rack up damage % and launch your rival off the stage.", chips:["Versus","Knockback","Stocks"], motif:"sunset", pal:{sky:["#ff9e57","#ffd56b"],mid:"#b5573f",ground:"#3c8a4a",acc:"#ff5a3c",acc2:"#33d6ff"}, p1:"#ff7a3c",p2:"#33d6ff"},
+  {slug:"shadow-dojo", title:"Shadow Dojo", icon:"🥷", tag:"Moonlit shuriken duel — wall-leap a vertical dojo and smoke-bomb dash past throws.", chips:["Versus","Shuriken","Wall-jump"], motif:"dojo", pal:{sky:["#0c0c1e","#1a1330"],mid:"#241a3a",ground:"#120c1e",acc:"#ff3b54",acc2:"#7c5cff"}, p1:"#ff3b54",p2:"#7c8bff"},
+  {slug:"lunar-drift", title:"Lunar Drift", icon:"🌙", tag:"Low-gravity moon co-op: ration jetpack fuel, cross craters, mine crystals.", chips:["Co-op","Jetpack","Low-G"], motif:"space", pal:{sky:["#05060f","#0c1030"],mid:"#3a3a52",ground:"#5a5a72",acc:"#7df0ff",acc2:"#b58bff"}, p1:"#ff9a3c",p2:"#37d6c6"},
+  {slug:"frostbite-peak", title:"Frostbite Peak", icon:"❄️", tag:"Slippery alpine snowball fight — slide on ice and arc snowballs to knock rivals off.", chips:["Versus","Snowballs","Ice physics"], motif:"snow", pal:{sky:["#a9d8ff","#e8f4ff"],mid:"#bcd6ec",ground:"#ffffff",acc:"#3aa0ff",acc2:"#2e7d32"}, p1:"#e0473a",p2:"#3a78e0"},
+  {slug:"gear-works", title:"Gear Works", icon:"⚙️", tag:"Two robots escape a factory of crushers, conveyors and lasers via co-op switches.", chips:["Co-op","Puzzle","Hazards"], motif:"factory", pal:{sky:["#1a1410","#241a12"],mid:"#3a2c1e",ground:"#1e1610",acc:"#ffb000",acc2:"#ff3b2f"}, p1:"#ffd23f",p2:"#37a6ff"},
+  {slug:"jungle-rumble", title:"Jungle Rumble", icon:"🐒", tag:"Vine-swing co-op trek — pendulum across chasms, roll through beasts, grab the gems.", chips:["Co-op","Vine-swing","Roll"], motif:"jungle", pal:{sky:["#0f3d2a","#1d6b3f"],mid:"#1d6b3f",ground:"#5a3a1e",acc:"#ffd23f",acc2:"#37e09a"}, p1:"#8a5a32",p2:"#e8a23a"},
+  {slug:"crypt-knights", title:"Crypt Knights", icon:"⚔️", tag:"Co-op dungeon brawler — sword, shield, skeletons, and a Bone Sovereign boss.", chips:["Co-op","Combat","Boss"], motif:"crypt", pal:{sky:["#0c0e12","#16181e"],mid:"#22262e",ground:"#101216",acc:"#ff8a2f",acc2:"#56d364"}, p1:"#9fb4d8",p2:"#d88a56"},
+  {slug:"pirates-plunder", title:"Pirate's Plunder", icon:"🏴‍☠️", tag:"Cannon-launch across the seas, beat the rising tide, and crack the treasure chest.", chips:["Co-op","Cannon-launch","Tide"], motif:"sea", pal:{sky:["#5fc7ff","#bdeeff"],mid:"#1d8fb0",ground:"#e3c98a",acc:"#ffd23f",acc2:"#147a99"}, p1:"#e0473a",p2:"#2e9d4a"},
+  {slug:"dino-valley", title:"Dino Valley", icon:"🦖", tag:"Mount Yoshi-style dinos for unique powers and cross lava to the valley's edge.", chips:["Co-op","Mounts","Abilities"], motif:"volcano", pal:{sky:["#ff9e57","#ffce6b"],mid:"#3a6b3a",ground:"#6b3a1e",acc:"#ff4a2f",acc2:"#4ab84a"}, p1:"#e8843a",p2:"#5ab84a"},
+  {slug:"cyber-dash", title:"Cyber Dash", icon:"🏙️", tag:"Grapple-hook and air-dash race through a rain-slick neon city. Pure speed.", chips:["Race","Grapple","Dash"], motif:"cyber", pal:{sky:["#06030f","#140726"],mid:"#1a0b33",ground:"#0a0518",acc:"#19e8ff",acc2:"#ff36c8"}, p1:"#19e8ff",p2:"#ff36c8"},
+  {slug:"slime-time", title:"Slime Time", icon:"🟢", tag:"Squishy co-op puzzles — cling to ceilings and grow or shrink to fit the gaps.", chips:["Co-op","Cling","Grow/Shrink"], motif:"goo", pal:{sky:["#10122a","#1a1e3e"],mid:"#2a2e54",ground:"#15182e",acc:"#8aff5a",acc2:"#b07bff"}, p1:"#8aff5a",p2:"#b07bff"},
+  {slug:"storm-chasers", title:"Storm Chasers", icon:"🪁", tag:"Glide and ride wind gusts up sky islands, dodging telegraphed lightning to the storm's eye.", chips:["Co-op","Glide","Wind"], motif:"sky", pal:{sky:["#3a6fb0","#9fc6ec"],mid:"#cfe2f5",ground:"#e8f0fa",acc:"#ffd23f",acc2:"#9b6bff"}, p1:"#ffcf3a",p2:"#3a8ae0"},
+];
+
+// ---- starfield ----
+(function(){
+  const c=document.getElementById('stars'),x=c.getContext('2d');let st=[];
+  function rs(){c.width=innerWidth;c.height=innerHeight;st=[];const n=Math.min(160,innerWidth/9|0);
+    for(let i=0;i<n;i++)st.push({x:Math.random()*c.width,y:Math.random()*c.height,r:Math.random()*1.4+.2,a:Math.random(),s:Math.random()*.02+.004});}
+  rs();addEventListener('resize',rs);
+  (function loop(){x.clearRect(0,0,c.width,c.height);for(const s of st){s.a+=s.s;const o=.3+.5*Math.abs(Math.sin(s.a));
+    x.globalAlpha=o;x.fillStyle='#cfe0ff';x.beginPath();x.arc(s.x,s.y,s.r,0,7);x.fill();}x.globalAlpha=1;requestAnimationFrame(loop);})();
+})();
+
+// ---- generative cover art (one canvas scene per game) ----
+function rng(seed){let s=seed>>>0;return()=>{s=(s*1664525+1013904223)>>>0;return s/4294967296;};}
+function lerp(a,b,t){return a+(b-a)*t}
+function hexFade(ctx,w,h,top,bot){const g=ctx.createLinearGradient(0,0,0,h);g.addColorStop(0,top);g.addColorStop(1,bot);ctx.fillStyle=g;ctx.fillRect(0,0,w,h);}
+function poly(ctx,pts,fill){ctx.fillStyle=fill;ctx.beginPath();ctx.moveTo(pts[0][0],pts[0][1]);for(let i=1;i<pts.length;i++)ctx.lineTo(pts[i][0],pts[i][1]);ctx.closePath();ctx.fill();}
+
+function drawHero(ctx,x,y,s,col){ // tiny glossy character silhouette
+  ctx.save();ctx.translate(x,y);
+  ctx.fillStyle='rgba(0,0,0,.25)';ctx.beginPath();ctx.ellipse(0,s*1.55,s*.9,s*.3,0,0,7);ctx.fill();
+  ctx.fillStyle=col;
+  // legs
+  ctx.fillRect(-s*.55,s*.5,s*.4,s);ctx.fillRect(s*.15,s*.5,s*.4,s);
+  // body
+  ctx.beginPath();ctx.roundRect(-s*.7,-s*.3,s*1.4,s*1.1,s*.4);ctx.fill();
+  // head
+  ctx.beginPath();ctx.arc(0,-s*.75,s*.62,0,7);ctx.fill();
+  // eye shine
+  ctx.fillStyle='rgba(255,255,255,.92)';ctx.beginPath();ctx.arc(s*.18,-s*.85,s*.16,0,7);ctx.fill();
+  ctx.fillStyle='#0a0a12';ctx.beginPath();ctx.arc(s*.22,-s*.83,s*.07,0,7);ctx.fill();
+  ctx.restore();
+}
+
+function drawCover(canvas, g){
+  const ctx=canvas.getContext('2d');
+  const W=canvas.width=560, H=canvas.height=350;
+  const p=g.pal, R=rng([...g.slug].reduce((a,c)=>a+c.charCodeAt(0),7));
+  hexFade(ctx,W,H,p.sky[0],p.sky[1]);
+
+  // motif-specific backdrops
+  const M=g.motif;
+  if(M==='space'||M==='neon'||M==='cyber'||M==='dojo'||M==='goo'){ // stars/glow dots
+    for(let i=0;i<70;i++){ctx.globalAlpha=R()*.7+.2;ctx.fillStyle=i%7?'#ffffff':p.acc;ctx.fillRect(R()*W,R()*H*.7,R()*2+.5,R()*2+.5);}
+    ctx.globalAlpha=1;
+  }
+  if(M==='space'){ // planet
+    const px=W*.78,py=H*.3,pr=46;const gg=ctx.createRadialGradient(px-14,py-14,6,px,py,pr);
+    gg.addColorStop(0,'#9fd6ff');gg.addColorStop(1,'#2a5fa0');ctx.fillStyle=gg;ctx.beginPath();ctx.arc(px,py,pr,0,7);ctx.fill();
+  }
+  if(M==='sunset'||M==='volcano'){ // sun
+    const sx=W*.74,sy=H*.32,sr=44;const gg=ctx.createRadialGradient(sx,sy,4,sx,sy,sr);
+    gg.addColorStop(0,'#fff4c0');gg.addColorStop(1,'rgba(255,180,80,0)');ctx.fillStyle=gg;ctx.beginPath();ctx.arc(sx,sy,sr,0,7);ctx.fill();
+  }
+  if(M==='hills'||M==='sea'){ // clouds
+    ctx.fillStyle='rgba(255,255,255,.85)';
+    for(let i=0;i<3;i++){const cx=80+i*180+R()*40,cy=60+R()*40;for(let j=0;j<4;j++){ctx.beginPath();ctx.arc(cx+j*22,cy,16+R()*8,0,7);ctx.fill();}}
+  }
+  if(M==='snow'||M==='sky'){ // falling flakes / wind
+    ctx.strokeStyle='rgba(255,255,255,.5)';ctx.lineWidth=1.5;
+    for(let i=0;i<40;i++){const fx=R()*W,fy=R()*H*.8;ctx.beginPath();ctx.moveTo(fx,fy);ctx.lineTo(fx-6,fy+10);ctx.stroke();}
+  }
+
+  // far layer (mountains/buildings/trees)
+  const horizon=H*0.66;
+  if(M==='cyber'||M==='neon'){ // skyline
+    for(let i=0;i<12;i++){const bw=28+R()*30,bx=i*48-10,bh=50+R()*120;
+      ctx.fillStyle=M==='cyber'?'#190a33':'#0c2230';ctx.fillRect(bx,horizon-bh,bw,bh+40);
+      for(let wy=horizon-bh+8;wy<horizon;wy+=10)for(let wx=bx+4;wx<bx+bw-4;wx+=8){if(R()>.5){ctx.fillStyle=R()>.5?p.acc:p.acc2;ctx.globalAlpha=.8;ctx.fillRect(wx,wy,3,4);}}
+      ctx.globalAlpha=1;}
+  } else if(M==='jungle'){ // canopy
+    poly(ctx,[[0,horizon],[0,H*.2],[W,H*.3],[W,horizon]],'#12502f');
+    ctx.fillStyle='#0d3d24';for(let i=0;i<7;i++){ctx.beginPath();ctx.arc(i*90+R()*40,H*.28+R()*30,40+R()*20,0,7);ctx.fill();}
+  } else if(M==='factory'||M==='crypt'){ // structures
+    ctx.fillStyle=M==='crypt'?'#1a1d24':'#2a2014';
+    for(let i=0;i<6;i++){const bx=i*100-20;ctx.fillRect(bx,horizon-110-R()*40,70,150);}
+    if(M==='factory'){ctx.strokeStyle='#5a4424';ctx.lineWidth=8;for(let i=0;i<5;i++){ctx.beginPath();ctx.arc(60+i*120,H*.25,30,0,Math.PI*2);ctx.stroke();}}
+  } else { // generic mountains
+    poly(ctx,[[0,horizon],[120,horizon-90],[260,horizon-30],[380,horizon-110],[W,horizon-40],[W,horizon]],p.mid);
+    poly(ctx,[[0,horizon],[180,horizon-50],[340,horizon-95],[W,horizon-30],[W,horizon]],shade(p.mid,-18));
+  }
+
+  // ground
+  ctx.fillStyle=p.ground;ctx.fillRect(0,horizon,W,H-horizon);
+  // ground accent line / surface
+  if(M==='sea'){const gg=ctx.createLinearGradient(0,horizon,0,H);gg.addColorStop(0,p.mid);gg.addColorStop(1,shade(p.mid,-20));ctx.fillStyle=gg;ctx.fillRect(0,horizon,W,H-horizon);
+    ctx.strokeStyle='rgba(255,255,255,.3)';ctx.lineWidth=2;for(let i=0;i<5;i++){ctx.beginPath();for(let xx=0;xx<=W;xx+=14)ctx.lineTo(xx,horizon+18+i*22+Math.sin(xx*.05+i)*4);ctx.stroke();}}
+  if(M==='temple'||M==='volcano'){ // lava / glow pool
+    ctx.fillStyle=p.acc;ctx.globalAlpha=.9;ctx.fillRect(0,H-34,W,34);
+    ctx.globalAlpha=.5;ctx.fillStyle='#fff2b0';for(let i=0;i<10;i++)ctx.fillRect(R()*W,H-34+R()*10,R()*30+8,3);ctx.globalAlpha=1;
+  }
+  ctx.fillStyle='rgba(255,255,255,.06)';ctx.fillRect(0,horizon,W,3);
+
+  // a platform the two heroes stand on
+  const plX=W*.5-70, plY=horizon-6, plW=140;
+  ctx.fillStyle=shade(p.ground,18);ctx.fillRect(plX,plY,plW,12);
+  ctx.fillStyle='rgba(255,255,255,.12)';ctx.fillRect(plX,plY,plW,3);
+
+  // two players (the 2P promise)
+  drawHero(ctx,W*.5-34,plY-26,16,g.p1);
+  drawHero(ctx,W*.5+34,plY-26,16,g.p2);
+
+  // accent flourish (game-specific spark)
+  ctx.globalCompositeOperation='lighter';
+  const ax=W*.5,ay=plY-70;const gg=ctx.createRadialGradient(ax,ay,2,ax,ay,90);
+  gg.addColorStop(0,hexA(p.acc,.35));gg.addColorStop(1,hexA(p.acc,0));ctx.fillStyle=gg;ctx.fillRect(ax-90,ay-90,180,180);
+  ctx.globalCompositeOperation='source-over';
+
+  // vignette
+  const vg=ctx.createRadialGradient(W/2,H/2,H*.3,W/2,H/2,H*.85);
+  vg.addColorStop(0,'rgba(0,0,0,0)');vg.addColorStop(1,'rgba(0,0,0,.5)');ctx.fillStyle=vg;ctx.fillRect(0,0,W,H);
+
+  // big ghost emoji glyph for theme flavor
+  ctx.globalAlpha=.16;ctx.font='110px serif';ctx.textAlign='left';ctx.fillText(g.icon,18,H-26);ctx.globalAlpha=1;
+}
+function shade(hex,amt){const n=parseInt(hex.slice(1),16);let r=(n>>16)+amt,g=((n>>8)&255)+amt,b=(n&255)+amt;
+  r=Math.max(0,Math.min(255,r));g=Math.max(0,Math.min(255,g));b=Math.max(0,Math.min(255,b));return'#'+((r<<16)|(g<<8)|b).toString(16).padStart(6,'0');}
+function hexA(hex,a){const n=parseInt(hex.slice(1),16);return`rgba(${n>>16},${(n>>8)&255},${n&255},${a})`;}
+
+// ---- build cards ----
+const grid=document.getElementById('grid');
+for(const g of GAMES){
+  const a=document.createElement('a');a.className='card';a.href=g.slug+'/index.html';
+  a.innerHTML=`
+    <span class="badge2p">2P</span>
+    <canvas class="cover"></canvas>
+    <div class="body">
+      <h3 class="ttl"><span>${g.icon}</span>${g.title}</h3>
+      <div class="tag">${g.tag}</div>
+      <div class="chips">${g.chips.map(c=>`<span class="chip">${c}</span>`).join('')}</div>
+      <span class="play">▶ Play</span>
+    </div>`;
+  grid.appendChild(a);
+  drawCover(a.querySelector('canvas'), g);
+}
+</script>
+</body>
+</html>

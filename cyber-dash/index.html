@@ -1,0 +1,1348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>CYBER DASH</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html, body { width:100%; height:100%; background:#05030c; overflow:hidden; }
+  body { font-family: 'Segoe UI', 'Helvetica Neue', sans-serif; color:#cfe9ff; }
+  #wrap { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; }
+  canvas { display:block; image-rendering:auto; touch-action:none; }
+  #hint { position:fixed; bottom:8px; left:50%; transform:translateX(-50%); font-size:11px;
+    color:#5a6f8a; letter-spacing:2px; text-transform:uppercase; pointer-events:none; opacity:.8; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game"></canvas></div>
+<div id="hint">M mute &nbsp;·&nbsp; P pause &nbsp;·&nbsp; R restart</div>
+<script>
+(function(){
+"use strict";
+
+// ----------------------------------------------------------------------------
+//  CYBER DASH — 2-player neon grapple-and-dash race. Single file, no deps.
+// ----------------------------------------------------------------------------
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+// Virtual render resolution (logical pixels). Canvas is scaled to fit window.
+const VW = 1280, VH = 720;
+let scale = 1, ox = 0, oy = 0, dpr = 1;
+
+function resize(){
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const ww = window.innerWidth, wh = window.innerHeight;
+  scale = Math.min(ww / VW, wh / VH);
+  const cw = Math.round(VW * scale), ch = Math.round(VH * scale);
+  canvas.style.width = cw + 'px';
+  canvas.style.height = ch + 'px';
+  canvas.width = Math.round(cw * dpr);
+  canvas.height = Math.round(ch * dpr);
+  ox = 0; oy = 0;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ----------------------------------------------------------------------------
+//  Audio — procedural WebAudio
+// ----------------------------------------------------------------------------
+const Sound = (function(){
+  let actx = null, master = null, muted = false;
+  let musicGain = null, musicTimer = 0, musicStep = 0, musicOn = false;
+
+  function ensure(){
+    if (actx) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      actx = new AC();
+      master = actx.createGain();
+      master.gain.value = 0.5;
+      master.connect(actx.destination);
+      musicGain = actx.createGain();
+      musicGain.gain.value = 0.0;
+      musicGain.connect(master);
+    } catch(e){ actx = null; }
+  }
+  function resume(){ ensure(); if (actx && actx.state === 'suspended') actx.resume(); }
+
+  function blip(freq, dur, type, vol, slideTo, delay){
+    ensure(); if (!actx || muted) return;
+    const t0 = actx.currentTime + (delay||0);
+    const o = actx.createOscillator();
+    const g = actx.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(freq, t0);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20,slideTo), t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime((vol||0.3), t0 + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(master);
+    o.start(t0); o.stop(t0 + dur + 0.02);
+  }
+  function noise(dur, vol, hp){
+    ensure(); if (!actx || muted) return;
+    const t0 = actx.currentTime;
+    const n = Math.floor(actx.sampleRate * dur);
+    const buf = actx.createBuffer(1, n, actx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i=0;i<n;i++) d[i] = (Math.random()*2-1) * (1 - i/n);
+    const src = actx.createBufferSource(); src.buffer = buf;
+    const g = actx.createGain(); g.gain.value = vol||0.25;
+    const f = actx.createBiquadFilter(); f.type='highpass'; f.frequency.value = hp||600;
+    src.connect(f); f.connect(g); g.connect(master);
+    src.start(t0);
+  }
+
+  const sfx = {
+    jump(){ blip(420, 0.18, 'square', 0.22, 720); },
+    dash(){ noise(0.22, 0.3, 900); blip(180, 0.25, 'sawtooth', 0.22, 60); },
+    grappleFire(){ blip(900, 0.12, 'square', 0.18, 1500); noise(0.06,0.12,1800); },
+    grappleAttach(){ blip(1400, 0.1, 'sine', 0.25, 700); blip(700,0.12,'triangle',0.18,1100,0.02); },
+    release(){ noise(0.18, 0.22, 700); blip(300,0.2,'sawtooth',0.16,800); },
+    checkpoint(){ blip(660,0.12,'triangle',0.25,990); blip(990,0.14,'triangle',0.22,1320,0.08); },
+    hurt(){ blip(160,0.3,'sawtooth',0.28,70); noise(0.2,0.2,400); },
+    win(){ const seq=[523,659,784,1046]; seq.forEach((f,i)=>blip(f,0.4,'square',0.26,f*1.5,i*0.13)); },
+    land(){ noise(0.12, 0.18, 500); blip(120,0.12,'sine',0.15,60); }
+  };
+
+  // simple synthwave bass+arp loop, scheduled per call from update via tick
+  const bass = [55, 55, 82.4, 73.4]; // A1 A1 E2 D2
+  const arp  = [220, 277, 330, 440, 330, 277];
+  function startMusic(){ musicOn = true; }
+  function stopMusic(){ musicOn = false; }
+  let musAcc = 0;
+  function tick(dt){
+    ensure(); if (!actx) return;
+    const target = (musicOn && !muted) ? 0.5 : 0.0;
+    musicGain.gain.value += (target - musicGain.gain.value) * Math.min(1, dt*4);
+    if (!musicOn || muted) return;
+    musAcc += dt;
+    const stepLen = 0.16;
+    while (musAcc >= stepLen){
+      musAcc -= stepLen;
+      const t0 = actx.currentTime;
+      // bass every 4 steps
+      if (musicStep % 2 === 0){
+        const bi = Math.floor(musicStep/4) % bass.length;
+        const o = actx.createOscillator(); const g = actx.createGain();
+        o.type='sawtooth'; o.frequency.value = bass[bi];
+        const f = actx.createBiquadFilter(); f.type='lowpass'; f.frequency.value=420;
+        g.gain.setValueAtTime(0.0001,t0); g.gain.exponentialRampToValueAtTime(0.18,t0+0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001,t0+stepLen*1.8);
+        o.connect(f); f.connect(g); g.connect(musicGain);
+        o.start(t0); o.stop(t0+stepLen*2);
+      }
+      // arp
+      const ai = musicStep % arp.length;
+      const o2 = actx.createOscillator(); const g2 = actx.createGain();
+      o2.type='square'; o2.frequency.value = arp[ai];
+      g2.gain.setValueAtTime(0.0001,t0); g2.gain.exponentialRampToValueAtTime(0.05,t0+0.01);
+      g2.gain.exponentialRampToValueAtTime(0.0001,t0+stepLen*0.9);
+      o2.connect(g2); g2.connect(musicGain);
+      o2.start(t0); o2.stop(t0+stepLen);
+      musicStep = (musicStep + 1) % 24;
+    }
+  }
+
+  return {
+    sfx, resume,
+    toggleMute(){ muted = !muted; if (master) master.gain.value = muted?0:0.5; return muted; },
+    isMuted(){ return muted; },
+    startMusic, stopMusic, tick
+  };
+})();
+
+// ----------------------------------------------------------------------------
+//  Input
+// ----------------------------------------------------------------------------
+const keys = {};
+window.addEventListener('keydown', e => {
+  const k = normKey(e);
+  if (!keys[k]) keys[k] = true;
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' ','Enter'].includes(e.key)) e.preventDefault();
+  handleMeta(e);
+});
+window.addEventListener('keyup', e => { keys[normKey(e)] = false; });
+window.addEventListener('blur', () => { for (const k in keys) keys[k]=false; if (game.state==='play') game.state='pause'; });
+
+function normKey(e){
+  // unify left/right shift
+  if (e.code === 'ShiftRight') return 'ShiftRight';
+  if (e.code === 'ShiftLeft') return 'ShiftLeft';
+  if (e.key && e.key.length === 1) return e.key.toLowerCase();
+  return e.key;
+}
+
+function handleMeta(e){
+  Sound.resume();
+  const k = normKey(e);
+  if (game.state === 'title' && (e.key === 'Enter' || e.key === ' ')) { startGame(); }
+  else if (game.state === 'win' && (k === 'r' || e.key === 'Enter')) { startGame(); }
+  else if (k === 'r' && game.state !== 'title') { startGame(); }
+  if (k === 'm') { const m = Sound.toggleMute(); }
+  if (k === 'p') { if (game.state==='play') game.state='pause'; else if (game.state==='pause') game.state='play'; }
+}
+
+// ----------------------------------------------------------------------------
+//  Math helpers
+// ----------------------------------------------------------------------------
+const clamp = (v,a,b)=> v<a?a:v>b?b:v;
+const lerp = (a,b,t)=> a+(b-a)*t;
+const rand = (a,b)=> a + Math.random()*(b-a);
+function aabb(ax,ay,aw,ah,bx,by,bw,bh){ return ax<bx+bw && ax+aw>bx && ay<by+bh && ay+ah>by; }
+
+// ----------------------------------------------------------------------------
+//  Level definition — one long hand-crafted neon-city course
+//  Built around platforms, chasms (grapple/dash), laser gates, spike pits,
+//  electric floors, grapple anchors, checkpoints, and a finish line.
+// ----------------------------------------------------------------------------
+const GROUND_Y = 600;
+let LEVEL = null;
+function buildLevel(){
+  const solids = [];   // {x,y,w,h}
+  const hazards = [];  // {x,y,w,h,type:'spike'|'laser'|'electric', t,phase}
+  const anchors = [];  // {x,y} grapple points
+  const cps = [];      // checkpoints {x, y}  (spawn position top)
+  const decos = [];
+
+  // helper
+  const P = (x,y,w,h)=> solids.push({x,y,w,h});
+  const A = (x,y)=> anchors.push({x,y});
+  const CP = (x,y)=> cps.push({x,y});
+
+  let x = 0;
+  // --- Start zone ---
+  P(0, GROUND_Y, 900, 200);
+  CP(120, GROUND_Y);            // start checkpoint
+  A(640, 300); A(1080, 240);
+
+  // chasm 1 — grapple across
+  P(1320, GROUND_Y, 520, 200);
+  A(1500, 250); A(1760, 300);
+  hazards.push({x:900, y:GROUND_Y, w:420, h:200, type:'spike'});
+
+  // raised platform + checkpoint
+  P(1980, 520, 380, 280);
+  CP(2040, 520);
+  A(2200, 260); A(2520, 230);
+
+  // laser gate corridor (dash through)
+  P(2520, 540, 700, 260);
+  hazards.push({x:2760, y:360, w:24, h:180, type:'laser', period:1.6, phase:0});
+  hazards.push({x:3020, y:360, w:24, h:180, type:'laser', period:1.6, phase:0.8});
+
+  // long swing pit
+  P(3360, GROUND_Y, 220, 200);
+  hazards.push({x:3220, y:GROUND_Y, w:140, h:200, type:'spike'});
+  A(3500, 230); A(3820, 200); A(4140, 240);
+  hazards.push({x:3580, y:GROUND_Y, w:560, h:200, type:'electric', period:1.2, phase:0});
+
+  // mid checkpoint plateau
+  P(4300, 470, 460, 330);
+  CP(4360, 470);
+  A(4560, 220);
+
+  // stair climb with electric floor gaps
+  P(4880, 540, 200, 60);
+  P(5160, 460, 200, 60);
+  hazards.push({x:5080, y:540, w:80, h:14, type:'electric', period:1.0, phase:0.3});
+  P(5440, 380, 220, 60);
+  A(5760, 180); A(6080, 200);
+
+  // big chasm — pure grapple flow
+  hazards.push({x:5660, y:GROUND_Y, w:760, h:200, type:'spike'});
+  P(6320, 500, 420, 300);
+  CP(6380, 500);
+  A(6560, 250); A(6880, 220); A(7200, 250);
+
+  // dash gauntlet — alternating lasers
+  P(6740, 540, 900, 260);
+  hazards.push({x:6960, y:360, w:24, h:180, type:'laser', period:1.3, phase:0});
+  hazards.push({x:7220, y:360, w:24, h:180, type:'laser', period:1.3, phase:0.45});
+  hazards.push({x:7480, y:360, w:24, h:180, type:'laser', period:1.3, phase:0.9});
+
+  // final swing to finish tower
+  hazards.push({x:7640, y:GROUND_Y, w:680, h:200, type:'spike'});
+  A(7820, 230); A(8120, 200); A(8420, 240);
+  P(8320, 440, 520, 360);
+  CP(8380, 440);
+
+  // finish line platform
+  P(8760, 380, 520, 420);
+  const finishX = 8980;
+  const finishY = 380;
+
+  // background decoration buildings (deterministic)
+  let seed = 1337;
+  const rnd = ()=>{ seed = (seed*1103515245+12345)&0x7fffffff; return seed/0x7fffffff; };
+  for (let i=0;i<140;i++){
+    decos.push({
+      x: i*70 + rnd()*40 - 200,
+      w: 36 + rnd()*60,
+      h: 120 + rnd()*360,
+      layer: rnd()<0.5?0:1,
+      hue: rnd()<0.5? 190 : 300,
+      lit: rnd()<0.6
+    });
+  }
+
+  const levelWidth = 9400;
+  return { solids, hazards, anchors, cps, decos, finishX, finishY, levelWidth };
+}
+
+// ----------------------------------------------------------------------------
+//  Particles
+// ----------------------------------------------------------------------------
+const particles = [];
+function spawnParticle(x,y,vx,vy,life,size,color,glow,grav){
+  particles.push({x,y,vx,vy,life,max:life,size,color,glow:glow!==false,grav:grav||0});
+}
+function updateParticles(dt){
+  for (let i=particles.length-1;i>=0;i--){
+    const p = particles[i];
+    p.life -= dt;
+    if (p.life<=0){ particles.splice(i,1); continue; }
+    p.vy += (p.grav)*dt;
+    p.x += p.vx*dt; p.y += p.vy*dt;
+    p.vx *= (1 - 2.0*dt);
+  }
+}
+function drawParticles(){
+  for (const p of particles){
+    const a = clamp(p.life/p.max,0,1);
+    ctx.globalAlpha = a;
+    if (p.glow){ ctx.shadowBlur = 14; ctx.shadowColor = p.color; }
+    ctx.fillStyle = p.color;
+    const s = p.size * (0.4 + a*0.6);
+    ctx.fillRect(p.x - s/2, p.y - s/2, s, s);
+    ctx.shadowBlur = 0;
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ----------------------------------------------------------------------------
+//  Player
+// ----------------------------------------------------------------------------
+const GRAV = 2100;
+const MOVE = 2400, MAXSPD = 460, FRICTION = 9, AIR_FRICTION = 1.2;
+const JUMP_V = 760, COYOTE = 0.10, BUFFER = 0.12;
+const DASH_SPD = 1180, DASH_TIME = 0.18, DASH_CD = 0.85;
+const GRAPPLE_RANGE = 520, GRAPPLE_PULL = 24, ROPE_DAMP = 0.999;
+
+function Player(idx, color, glow, controls){
+  return {
+    idx, color, glow, controls,
+    x:0, y:0, w:30, h:44, vx:0, vy:0,
+    onGround:false, facing:1,
+    coyote:0, buffer:0, jumpsHeld:false, jumpCut:false,
+    dashCd:0, dashing:0, dashDir:1,
+    grappling:false, anchor:null, ropeLen:0, hookX:0, hookY:0, hookFly:0, hookTargetX:0, hookTargetY:0,
+    cp:0,                 // last checkpoint index reached
+    spawnX:0, spawnY:0,
+    animTime:0, animState:'idle', runFrame:0,
+    respawnFlash:0, hurtCd:0,
+    afterimg:[],
+    finished:false, finishTime:0,
+    landShake:0
+  };
+}
+
+let P1, P2, players;
+
+function resetPlayer(p){
+  const cp = LEVEL.cps[p.cp];
+  p.x = cp.x; p.y = cp.y - p.h - 1;
+  p.vx = 0; p.vy = 0;
+  p.grappling = false; p.anchor = null; p.hookFly = 0;
+  p.dashing = 0; p.dashCd = 0;
+  p.respawnFlash = 0.6;
+  p.afterimg.length = 0;
+}
+
+// ----------------------------------------------------------------------------
+//  Game state
+// ----------------------------------------------------------------------------
+const game = {
+  state: 'title',     // title | play | pause | win
+  time: 0,
+  winner: null,
+  shake: 0,
+  camX: 0, camY: 0,
+  flashFinish: 0
+};
+
+function startGame(){
+  Sound.resume();
+  LEVEL = buildLevel();
+  P1 = Player(0, '#15e0ff', '#15e0ff', {
+    left:'a', right:'d', jump:'w', dash:'s', grapple:'e'
+  });
+  P2 = Player(1, '#ff3cf0', '#ff3cf0', {
+    left:'ArrowLeft', right:'ArrowRight', jump:'ArrowUp', dash:'ArrowDown', grapple:'ShiftRight'
+  });
+  players = [P1, P2];
+  for (const p of players){ p.cp = 0; resetPlayer(p); p.finished=false; p.respawnFlash=0; }
+  particles.length = 0;
+  game.state = 'play';
+  game.time = 0;
+  game.winner = null;
+  game.shake = 0;
+  game.camX = 0; game.camY = 0;
+  game.flashFinish = 0;
+  Sound.startMusic();
+}
+
+// ----------------------------------------------------------------------------
+//  Collision against solids
+// ----------------------------------------------------------------------------
+function collide(p, dt){
+  // horizontal
+  p.x += p.vx * dt;
+  for (const s of LEVEL.solids){
+    if (aabb(p.x,p.y,p.w,p.h, s.x,s.y,s.w,s.h)){
+      if (p.vx > 0) p.x = s.x - p.w;
+      else if (p.vx < 0) p.x = s.x + s.w;
+      if (!p.grappling) p.vx = 0;
+    }
+  }
+  // vertical
+  p.onGround = false;
+  p.y += p.vy * dt;
+  for (const s of LEVEL.solids){
+    if (aabb(p.x,p.y,p.w,p.h, s.x,s.y,s.w,s.h)){
+      if (p.vy > 0){
+        p.y = s.y - p.h;
+        if (p.vy > 900){
+          // hard landing
+          game.shake = Math.max(game.shake, Math.min(14, p.vy/90));
+          p.landShake = 0.18;
+          Sound.sfx.land();
+          for (let i=0;i<10;i++) spawnParticle(p.x+p.w/2, p.y+p.h, rand(-160,160), rand(-220,-40), rand(0.2,0.45), rand(2,5), p.color, true, 600);
+        }
+        p.vy = 0; p.onGround = true;
+      } else if (p.vy < 0){
+        p.y = s.y + s.h; p.vy = 0;
+      }
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+//  Grapple logic
+// ----------------------------------------------------------------------------
+function nearestAnchor(p){
+  // prefer anchors ahead & above within range
+  let best = null, bestScore = Infinity;
+  const cx = p.x + p.w/2, cy = p.y + p.h/2;
+  for (const a of LEVEL.anchors){
+    const dx = a.x - cx, dy = a.y - cy;
+    const d = Math.hypot(dx, dy);
+    if (d > GRAPPLE_RANGE) continue;
+    if (a.y > cy + 30) continue; // must be roughly above
+    // favor anchors in facing direction & higher up
+    let score = d;
+    if ((dx>0) !== (p.facing>0)) score += 220;
+    if (best === null || score < bestScore){ best = a; bestScore = score; }
+  }
+  return best;
+}
+
+function fireGrapple(p){
+  const a = nearestAnchor(p);
+  if (!a) return false;
+  p.anchor = a;
+  const cx = p.x + p.w/2, cy = p.y + p.h/2;
+  p.hookX = cx; p.hookY = cy;
+  p.hookTargetX = a.x; p.hookTargetY = a.y;
+  p.hookFly = 1; // flying out
+  Sound.sfx.grappleFire();
+  return true;
+}
+
+function attachGrapple(p){
+  p.grappling = true;
+  p.hookFly = 0;
+  const cx = p.x + p.w/2, cy = p.y + p.h/2;
+  p.ropeLen = Math.max(80, Math.hypot(p.anchor.x - cx, p.anchor.y - cy));
+  Sound.sfx.grappleAttach();
+  for (let i=0;i<14;i++) spawnParticle(p.anchor.x, p.anchor.y, rand(-200,200), rand(-200,200), rand(0.2,0.5), rand(2,4), '#ffffff', true, 0);
+}
+
+function releaseGrapple(p){
+  if (p.grappling || p.hookFly){
+    if (p.grappling) Sound.sfx.release();
+    if (p.grappling){
+      for (let i=0;i<8;i++) spawnParticle(p.x+p.w/2, p.y+p.h/2, rand(-140,140), rand(-140,40), rand(0.2,0.4), rand(2,4), p.color, true, 300);
+    }
+  }
+  p.grappling = false; p.anchor = null; p.hookFly = 0;
+}
+
+function updateGrapple(p, dt){
+  const c = p.controls;
+  const held = keys[c.grapple];
+
+  // hook flying out toward target
+  if (p.hookFly){
+    const dx = p.hookTargetX - p.hookX, dy = p.hookTargetY - p.hookY;
+    const d = Math.hypot(dx,dy);
+    const step = 2600 * dt;
+    if (d <= step){ p.hookX = p.hookTargetX; p.hookY = p.hookTargetY; attachGrapple(p); }
+    else { p.hookX += dx/d*step; p.hookY += dy/d*step; }
+    if (!held){ releaseGrapple(p); }
+    return;
+  }
+
+  if (p.grappling){
+    if (!held){ releaseGrapple(p); return; }
+    const ax = p.anchor.x, ay = p.anchor.y;
+    const cx = p.x + p.w/2, cy = p.y + p.h/2;
+    let dx = cx - ax, dy = cy - ay;
+    let dist = Math.hypot(dx,dy) || 0.0001;
+
+    // reel in (shorten rope) when pressing up-ish via jump key for climb
+    if (keys[c.jump]) p.ropeLen = Math.max(70, p.ropeLen - GRAPPLE_PULL*60*dt);
+
+    // swing acceleration (player steer left/right adds tangential force)
+    let steer = 0;
+    if (keys[c.left]) steer -= 1;
+    if (keys[c.right]) steer += 1;
+    if (steer !== 0){
+      // tangent direction
+      const tx = -dy/dist, ty = dx/dist;
+      p.vx += tx * steer * 1100 * dt;
+      p.vy += ty * steer * 1100 * dt;
+    }
+
+    // gravity still applies during swing
+    p.vy += GRAV * 0.85 * dt;
+
+    // integrate position
+    p.x += p.vx * dt; p.y += p.vy * dt;
+
+    // rope constraint
+    const ncx = p.x + p.w/2, ncy = p.y + p.h/2;
+    dx = ncx - ax; dy = ncy - ay; dist = Math.hypot(dx,dy) || 0.0001;
+    if (dist > p.ropeLen){
+      const nx = dx/dist, ny = dy/dist;
+      const corr = dist - p.ropeLen;
+      p.x -= nx * corr; p.y -= ny * corr;
+      // remove radial velocity component (keep tangential -> pendulum)
+      const radial = p.vx*nx + p.vy*ny;
+      p.vx -= nx * radial; p.vy -= ny * radial;
+    }
+    p.vx *= ROPE_DAMP; p.vy *= ROPE_DAMP;
+
+    // sparks at anchor while swinging
+    if (Math.random() < 0.4) spawnParticle(ax, ay, rand(-40,40), rand(-40,40), rand(0.1,0.25), rand(1,3), '#bfffff', true, 0);
+
+    // solid collision while swinging (so you don't clip into walls)
+    for (const s of LEVEL.solids){
+      if (aabb(p.x,p.y,p.w,p.h, s.x,s.y,s.w,s.h)){
+        // simple push-out vertical
+        if (p.vy>0 && cy < s.y){ p.y = s.y - p.h; p.vy=0; releaseGrapple(p); }
+      }
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+//  Hazard check
+// ----------------------------------------------------------------------------
+function hazardActive(hz){
+  if (hz.type === 'spike') return true;
+  // laser & electric pulse
+  const t = (game.time / (hz.period||1) + (hz.phase||0)) % 1;
+  return t < 0.55;
+}
+function checkHazards(p){
+  if (p.hurtCd > 0) return;
+  for (const hz of LEVEL.hazards){
+    if (!hazardActive(hz)) continue;
+    if (aabb(p.x,p.y,p.w,p.h, hz.x,hz.y,hz.w,hz.h)){
+      hitHazard(p);
+      return;
+    }
+  }
+  if (p.y > 1300){ hitHazard(p); }
+}
+function hitHazard(p){
+  p.hurtCd = 1.0;
+  Sound.sfx.hurt();
+  game.shake = Math.max(game.shake, 16);
+  for (let i=0;i<26;i++) spawnParticle(p.x+p.w/2, p.y+p.h/2, rand(-340,340), rand(-340,200), rand(0.3,0.7), rand(2,6), p.color, true, 500);
+  releaseGrapple(p);
+  resetPlayer(p);
+}
+
+// ----------------------------------------------------------------------------
+//  Checkpoints + finish
+// ----------------------------------------------------------------------------
+function checkProgress(p){
+  for (let i=p.cp+1; i<LEVEL.cps.length; i++){
+    const cp = LEVEL.cps[i];
+    if (Math.abs((p.x+p.w/2) - cp.x) < 90 && Math.abs((p.y+p.h) - cp.y) < 200){
+      p.cp = i;
+      Sound.sfx.checkpoint();
+      for (let k=0;k<18;k++) spawnParticle(cp.x, cp.y-40, rand(-160,160), rand(-260,-40), rand(0.4,0.8), rand(2,5), p.color, true, 400);
+    }
+  }
+  // finish
+  if (!p.finished && (p.x+p.w/2) > LEVEL.finishX && (p.y+p.h) <= LEVEL.finishY + 30 && (p.y+p.h) > LEVEL.finishY - 220){
+    p.finished = true;
+    p.finishTime = game.time;
+    game.flashFinish = 1;
+    if (!game.winner){
+      game.winner = p;
+      Sound.sfx.win();
+      Sound.stopMusic();
+      setTimeout(()=>{ game.state = 'win'; }, 700);
+      game.state = 'play'; // keep playing briefly for the burst
+      // schedule via flag
+      game._winPending = true; game._winTimer = 0.8;
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+//  Update one player
+// ----------------------------------------------------------------------------
+function updatePlayer(p, dt){
+  if (p.finished) { p.animState='idle'; return; }
+  const c = p.controls;
+  if (p.hurtCd>0) p.hurtCd -= dt;
+  if (p.respawnFlash>0) p.respawnFlash -= dt;
+  if (p.dashCd>0) p.dashCd -= dt;
+  if (p.landShake>0) p.landShake -= dt;
+
+  // ---- grapple takes over physics when active ----
+  const grapKey = keys[c.grapple];
+  if (!p.grappling && !p.hookFly && grapKey && !p._grapWasDown){
+    fireGrapple(p);
+  }
+  p._grapWasDown = grapKey;
+
+  if (p.grappling || p.hookFly){
+    updateGrapple(p, dt);
+    p.animState = 'grapple';
+    if (p.vx > 5) p.facing = 1; else if (p.vx < -5) p.facing = -1;
+    // afterimage on fast swing
+    if (Math.hypot(p.vx,p.vy) > 520 && Math.random()<0.6) pushAfter(p);
+    decayAfter(p, dt);
+    checkHazards(p); checkProgress(p);
+    p.animTime += dt;
+    return;
+  }
+
+  // ---- dash ----
+  if (p.dashing > 0){
+    p.dashing -= dt;
+    p.vx = DASH_SPD * p.dashDir;
+    p.vy = 0;
+    p.animState = 'dash';
+    if (Math.random()<0.9) pushAfter(p);
+    // dash trail particles
+    spawnParticle(p.x+p.w/2 - p.dashDir*14, p.y+p.h/2, -p.dashDir*rand(40,160), rand(-60,60), rand(0.15,0.35), rand(2,5), p.color, true, 0);
+    collide(p, dt);
+    decayAfter(p, dt);
+    checkHazards(p); checkProgress(p);
+    p.animTime += dt;
+    if (p.vx>0)p.facing=1; else if(p.vx<0)p.facing=-1;
+    return;
+  }
+
+  // start dash
+  if (keys[c.dash] && !p._dashWasDown && p.dashCd <= 0){
+    p.dashing = DASH_TIME;
+    p.dashCd = DASH_CD;
+    p.dashDir = p.facing;
+    Sound.sfx.dash();
+    game.shake = Math.max(game.shake, 5);
+  }
+  p._dashWasDown = keys[c.dash];
+
+  // ---- normal movement ----
+  let ax = 0;
+  if (keys[c.left]) { ax -= MOVE; p.facing = -1; }
+  if (keys[c.right]) { ax += MOVE; p.facing = 1; }
+  p.vx += ax * dt;
+
+  // friction
+  const fr = p.onGround ? FRICTION : AIR_FRICTION;
+  if (ax === 0) p.vx -= p.vx * Math.min(1, fr*dt);
+  p.vx = clamp(p.vx, -MAXSPD, MAXSPD);
+
+  // coyote + buffer
+  if (p.onGround) p.coyote = COYOTE; else p.coyote -= dt;
+  if (keys[c.jump]){ if (!p._jumpWasDown) p.buffer = BUFFER; }
+  else { p.buffer = 0; p.jumpCut = true; }
+  if (p.buffer>0) p.buffer -= dt;
+  p._jumpWasDown = keys[c.jump];
+
+  if (p.buffer>0 && p.coyote>0){
+    p.vy = -JUMP_V;
+    p.coyote = 0; p.buffer = 0; p.jumpCut = false;
+    Sound.sfx.jump();
+    for (let i=0;i<6;i++) spawnParticle(p.x+p.w/2, p.y+p.h, rand(-100,100), rand(0,120), rand(0.15,0.3), rand(2,4), p.color, true, 200);
+  }
+  // variable jump height
+  if (p.vy < 0 && !keys[c.jump] && p.jumpCut){ p.vy *= Math.pow(0.0001, dt); if (p.vy < -260) p.vy = -260; }
+
+  // gravity
+  p.vy += GRAV * dt;
+  p.vy = clamp(p.vy, -2000, 1700);
+
+  collide(p, dt);
+
+  // anim state
+  if (!p.onGround) p.animState = p.vy < 0 ? 'jump' : 'fall';
+  else if (Math.abs(p.vx) > 40) p.animState = 'run';
+  else p.animState = 'idle';
+
+  decayAfter(p, dt);
+  checkHazards(p); checkProgress(p);
+  p.animTime += dt;
+}
+
+function pushAfter(p){
+  p.afterimg.push({x:p.x, y:p.y, facing:p.facing, life:0.32, max:0.32, state:p.animState, frame:p.runFrame});
+  if (p.afterimg.length>10) p.afterimg.shift();
+}
+function decayAfter(p, dt){
+  for (let i=p.afterimg.length-1;i>=0;i--){ p.afterimg[i].life -= dt; if (p.afterimg[i].life<=0) p.afterimg.splice(i,1); }
+}
+
+// ----------------------------------------------------------------------------
+//  Camera — frame both players (zoom out if far apart)
+// ----------------------------------------------------------------------------
+function updateCamera(dt){
+  const midX = (P1.x + P2.x)/2 + 15;
+  const midY = (P1.y + P2.y)/2 + 20;
+  const tx = clamp(midX - VW/2, 0, LEVEL.levelWidth - VW);
+  const ty = clamp(midY - VH/2 - 40, -200, GROUND_Y - VH/2);
+  game.camX = lerp(game.camX, tx, Math.min(1, dt*5));
+  game.camY = lerp(game.camY, ty, Math.min(1, dt*5));
+}
+
+// ----------------------------------------------------------------------------
+//  Drawing — sprites
+// ----------------------------------------------------------------------------
+function drawRunner(p, sx, sy, facing, state, frame, alpha, ghost){
+  ctx.save();
+  ctx.translate(sx + p.w/2, sy + p.h/2);
+  ctx.scale(facing, 1);
+  ctx.translate(-p.w/2, -p.h/2);
+  ctx.globalAlpha = alpha;
+
+  const c = p.color;
+  const dark = p.idx===0 ? '#0a3a44' : '#3a0a38';
+  const suit = p.idx===0 ? '#0e7a8c' : '#8c0e84';
+  const skin = '#e8d2c0';
+
+  // body pose offsets per state
+  let legPhase = 0, armPhase = 0, lean = 0, crouch = 0;
+  if (state==='run'){ legPhase = Math.sin(frame/6*Math.PI*2); armPhase = -legPhase; lean = 2; }
+  else if (state==='jump'){ legPhase = 0.5; armPhase=-0.6; lean=3; crouch=-2; }
+  else if (state==='fall'){ legPhase = -0.4; armPhase=0.4; lean=1; }
+  else if (state==='dash'){ lean = 7; crouch = 6; }
+  else if (state==='grapple'){ lean = 4; armPhase = -1.4; }
+  else { legPhase = Math.sin(p.animTime*3)*0.12; }
+
+  const gx = (n)=> n; // grid passthrough
+
+  if (!ghost){ ctx.shadowBlur = 16; ctx.shadowColor = c; }
+
+  // ---- legs ----
+  ctx.fillStyle = suit;
+  // back leg
+  ctx.fillRect(8 + lean - legPhase*6, 28 - crouch, 7, 16 + legPhase*2);
+  // front leg
+  ctx.fillStyle = dark;
+  ctx.fillRect(15 + lean + legPhase*6, 28 - crouch, 7, 16 - legPhase*2);
+  // boots (neon)
+  ctx.fillStyle = c;
+  ctx.fillRect(8 + lean - legPhase*6, 42 - crouch, 8, 3);
+  ctx.fillRect(15 + lean + legPhase*6, 42 - crouch, 8, 3);
+
+  // ---- torso (sleek suit) ----
+  ctx.fillStyle = dark;
+  ctx.fillRect(8 + lean, 12 - crouch, 16, 18);
+  // neon trim chest
+  ctx.fillStyle = c;
+  ctx.fillRect(8 + lean, 12 - crouch, 16, 2);
+  ctx.fillRect(8 + lean, 20 - crouch, 16, 2);
+  // suit accent stripe
+  ctx.fillStyle = suit;
+  ctx.fillRect(14 + lean, 13 - crouch, 4, 16);
+
+  // ---- arms ----
+  ctx.fillStyle = suit;
+  if (state==='grapple'){
+    // extended arm up-forward
+    ctx.fillRect(20 + lean, 8 - crouch, 14, 5);
+    ctx.fillStyle = c; ctx.fillRect(32 + lean, 7 - crouch, 4, 4);
+  } else if (state==='dash'){
+    ctx.fillRect(2 + lean, 16 - crouch, 16, 5);  // both arms back
+  } else {
+    ctx.fillRect(20 + lean + armPhase*4, 14 - crouch, 6, 12);
+    ctx.fillRect(6 + lean - armPhase*4, 14 - crouch, 6, 12);
+  }
+
+  // ---- head + visor ----
+  ctx.fillStyle = skin;
+  ctx.fillRect(11 + lean, 2 - crouch, 12, 11);
+  // helmet shell
+  ctx.fillStyle = dark;
+  ctx.fillRect(10 + lean, 0 - crouch, 14, 5);
+  ctx.fillRect(10 + lean, 0 - crouch, 3, 12);
+  // visor (glowing)
+  ctx.fillStyle = c;
+  if (!ghost){ ctx.shadowBlur = 20; ctx.shadowColor = c; }
+  ctx.fillRect(14 + lean, 4 - crouch, 9, 4);
+  ctx.shadowBlur = 0;
+  // visor highlight
+  ctx.fillStyle = '#ffffff';
+  ctx.globalAlpha = alpha*0.7;
+  ctx.fillRect(19 + lean, 4 - crouch, 2, 2);
+  ctx.globalAlpha = alpha;
+
+  // back fin / antenna (neon)
+  ctx.fillStyle = c;
+  if (!ghost){ ctx.shadowBlur = 12; ctx.shadowColor = c; }
+  ctx.fillRect(9 + lean, 1 - crouch, 2, 6);
+  ctx.shadowBlur = 0;
+
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+
+// ----------------------------------------------------------------------------
+//  Background parallax
+// ----------------------------------------------------------------------------
+const rainDrops = [];
+for (let i=0;i<160;i++) rainDrops.push({x:Math.random()*VW, y:Math.random()*VH, len:rand(8,22), spd:rand(700,1200)});
+
+function drawBackground(dt){
+  // sky gradient
+  const g = ctx.createLinearGradient(0,0,0,VH);
+  g.addColorStop(0,'#0a0420');
+  g.addColorStop(0.5,'#100833');
+  g.addColorStop(1,'#1a0a2e');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,VW,VH);
+
+  // distant glow horizon
+  const hg = ctx.createRadialGradient(VW*0.5, VH*0.7, 40, VW*0.5, VH*0.7, VW*0.7);
+  hg.addColorStop(0,'rgba(120,30,160,0.25)');
+  hg.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle = hg;
+  ctx.fillRect(0,0,VW,VH);
+
+  // far buildings (layer 0) — slow parallax
+  drawBuildings(0, 0.25, 0.42, 0.10);
+  // mid buildings (layer 1)
+  drawBuildings(1, 0.5, 0.62, 0.18);
+}
+
+function drawBuildings(layer, par, baseY, alpha){
+  const camX = game.camX * par;
+  ctx.save();
+  for (const b of LEVEL.decos){
+    if (b.layer !== layer) continue;
+    const x = b.x*1.6 - camX;
+    if (x < -120 || x > VW+120) continue;
+    const y = VH*baseY - b.h*(layer===0?0.7:1);
+    const col = b.layer===0 ? '#160c33' : '#221045';
+    ctx.fillStyle = col;
+    ctx.fillRect(x, y, b.w, VH - y);
+    // neon edge
+    ctx.globalAlpha = alpha+0.2;
+    ctx.fillStyle = `hsl(${b.hue} 100% 60%)`;
+    ctx.shadowBlur = 10; ctx.shadowColor = `hsl(${b.hue} 100% 60%)`;
+    ctx.fillRect(x, y, b.w, 2);
+    ctx.shadowBlur = 0;
+    // lit windows
+    if (b.lit){
+      ctx.globalAlpha = alpha+0.35;
+      ctx.fillStyle = `hsl(${b.hue} 100% 70%)`;
+      for (let wy=y+10; wy<VH-10; wy+=18){
+        for (let wx=x+6; wx<x+b.w-6; wx+=14){
+          if (((wx*7+wy*3)|0)%5===0){ ctx.fillRect(wx,wy,4,6); }
+        }
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+  ctx.restore();
+}
+
+function drawRain(dt){
+  ctx.strokeStyle = 'rgba(150,200,255,0.18)';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  for (const d of rainDrops){
+    d.y += d.spd*dt; d.x -= 120*dt;
+    if (d.y > VH){ d.y = -20; d.x = Math.random()*VW; }
+    if (d.x < 0){ d.x = VW; }
+    ctx.moveTo(d.x, d.y);
+    ctx.lineTo(d.x - 6, d.y + d.len);
+  }
+  ctx.stroke();
+}
+
+// ----------------------------------------------------------------------------
+//  World drawing
+// ----------------------------------------------------------------------------
+function drawWorld(){
+  const cx = game.camX, cy = game.camY;
+  ctx.save();
+  ctx.translate(-cx, -cy);
+
+  // ground/platforms
+  for (const s of LEVEL.solids){
+    if (s.x - cx > VW+80 || s.x+s.w - cx < -80) continue;
+    // body
+    ctx.fillStyle = '#0b0820';
+    ctx.fillRect(s.x, s.y, s.w, s.h);
+    // top neon edge
+    ctx.fillStyle = '#1a1340';
+    ctx.fillRect(s.x, s.y, s.w, 6);
+    ctx.shadowBlur = 14; ctx.shadowColor = '#2cf0ff';
+    ctx.fillStyle = 'rgba(44,240,255,0.9)';
+    ctx.fillRect(s.x, s.y, s.w, 2);
+    ctx.shadowBlur = 0;
+    // edge accents
+    ctx.fillStyle = 'rgba(140,80,255,0.5)';
+    ctx.fillRect(s.x, s.y, 2, s.h);
+    ctx.fillRect(s.x+s.w-2, s.y, 2, s.h);
+    // grid lines
+    ctx.strokeStyle = 'rgba(90,60,180,0.18)';
+    ctx.lineWidth = 1;
+    for (let gx=s.x; gx<s.x+s.w; gx+=40){ ctx.beginPath(); ctx.moveTo(gx, s.y+6); ctx.lineTo(gx, s.y+s.h); ctx.stroke(); }
+  }
+
+  // hazards
+  for (const hz of LEVEL.hazards){
+    if (hz.x - cx > VW+80 || hz.x+hz.w - cx < -80) continue;
+    const active = hazardActive(hz);
+    if (hz.type==='spike'){
+      ctx.fillStyle = '#1a0a1a';
+      ctx.fillRect(hz.x, hz.y, hz.w, hz.h);
+      // spikes
+      ctx.fillStyle = '#ff2a6d';
+      ctx.shadowBlur = 12; ctx.shadowColor = '#ff2a6d';
+      for (let sx=hz.x; sx<hz.x+hz.w; sx+=24){
+        ctx.beginPath();
+        ctx.moveTo(sx, hz.y+10);
+        ctx.lineTo(sx+12, hz.y-14);
+        ctx.lineTo(sx+24, hz.y+10);
+        ctx.closePath(); ctx.fill();
+      }
+      ctx.shadowBlur = 0;
+    } else if (hz.type==='laser'){
+      const a = active ? 1 : 0.18;
+      ctx.globalAlpha = a;
+      ctx.fillStyle = '#ff3cf0';
+      ctx.shadowBlur = active?22:6; ctx.shadowColor = '#ff3cf0';
+      ctx.fillRect(hz.x, hz.y, hz.w, hz.h);
+      // emitters
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#440a40';
+      ctx.fillRect(hz.x-6, hz.y-10, hz.w+12, 10);
+      ctx.fillRect(hz.x-6, hz.y+hz.h, hz.w+12, 10);
+      ctx.shadowBlur = 0;
+    } else if (hz.type==='electric'){
+      const a = active ? 1 : 0.2;
+      ctx.globalAlpha = a;
+      ctx.fillStyle = '#1a1240';
+      ctx.fillRect(hz.x, hz.y, hz.w, hz.h);
+      if (active){
+        ctx.strokeStyle = '#4df0ff';
+        ctx.shadowBlur = 16; ctx.shadowColor='#4df0ff';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        let yy = hz.y + hz.h*0.4;
+        ctx.moveTo(hz.x, yy);
+        for (let xx=hz.x; xx<hz.x+hz.w; xx+=16){
+          yy = hz.y + hz.h*0.4 + (Math.random()*hz.h*0.5 - hz.h*0.25);
+          ctx.lineTo(xx, yy);
+        }
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // anchors (grapple points)
+  for (const a of LEVEL.anchors){
+    if (a.x - cx > VW+80 || a.x - cx < -80) continue;
+    const pulse = 0.6 + 0.4*Math.sin(game.time*3 + a.x);
+    ctx.fillStyle = '#ffcf3c';
+    ctx.shadowBlur = 16*pulse; ctx.shadowColor = '#ffcf3c';
+    ctx.beginPath(); ctx.arc(a.x, a.y, 7, 0, Math.PI*2); ctx.fill();
+    ctx.strokeStyle = `rgba(255,207,60,${pulse*0.6})`;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(a.x, a.y, 13, 0, Math.PI*2); ctx.stroke();
+    ctx.shadowBlur = 0;
+  }
+
+  // checkpoints
+  for (let i=1;i<LEVEL.cps.length;i++){
+    const cp = LEVEL.cps[i];
+    if (cp.x - cx > VW+80 || cp.x - cx < -80) continue;
+    const reached = P1.cp>=i || P2.cp>=i;
+    ctx.strokeStyle = reached ? 'rgba(60,255,160,0.8)' : 'rgba(120,140,200,0.5)';
+    ctx.shadowBlur = reached?14:4; ctx.shadowColor = reached?'#3cffa0':'#6080c0';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(cp.x, cp.y); ctx.lineTo(cp.x, cp.y-180); ctx.stroke();
+    // flag
+    ctx.fillStyle = reached ? 'rgba(60,255,160,0.9)' : 'rgba(120,140,200,0.6)';
+    ctx.beginPath(); ctx.moveTo(cp.x, cp.y-180); ctx.lineTo(cp.x+34, cp.y-166); ctx.lineTo(cp.x, cp.y-152); ctx.closePath(); ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+
+  // finish line
+  const fx = LEVEL.finishX, fy = LEVEL.finishY;
+  ctx.save();
+  const flash = 0.7 + 0.3*Math.sin(game.time*8);
+  ctx.shadowBlur = 26*flash; ctx.shadowColor = '#ffffff';
+  for (let yy=fy-300; yy<fy+30; yy+=24){
+    for (let i=0;i<2;i++){
+      ctx.fillStyle = ((Math.floor(yy/24)+i)%2===0) ? '#fefefe' : '#15e0ff';
+      ctx.fillRect(fx + i*16, yy, 16, 24);
+    }
+  }
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = 'rgba(255,255,255,'+(0.1+0.1*flash)+')';
+  ctx.fillRect(fx-2, fy-300, 40, 330);
+  ctx.restore();
+
+  // ---- particles (world space) ----
+  drawParticles();
+
+  // ---- players ----
+  for (const p of players){
+    // afterimages
+    for (const a of p.afterimg){
+      const al = (a.life/a.max)*0.5;
+      const tmp = {idx:p.idx,color:p.color,w:p.w,h:p.h,animTime:p.animTime};
+      drawRunner(tmp, a.x, a.y, a.facing, a.state, a.frame, al, true);
+    }
+    // rope + hook
+    if (p.grappling || p.hookFly){
+      const cxp = p.x+p.w/2, cyp = p.y+p.h/2;
+      const ex = p.hookFly ? p.hookX : p.anchor.x;
+      const ey = p.hookFly ? p.hookY : p.anchor.y;
+      ctx.strokeStyle = p.color;
+      ctx.shadowBlur = 10; ctx.shadowColor = p.color;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath(); ctx.moveTo(cxp, cyp); ctx.lineTo(ex, ey); ctx.stroke();
+      // hook tip
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(ex-3, ey-3, 6, 6);
+      ctx.shadowBlur = 0;
+    }
+    // respawn flash blink
+    let alpha = 1;
+    if (p.respawnFlash>0 && (Math.floor(game.time*20)%2===0)) alpha = 0.35;
+    if (p.hurtCd>0.5 && (Math.floor(game.time*24)%2===0)) alpha = 0.4;
+    if (p.animState==='run') p.runFrame = (p.runFrame + (Math.abs(p.vx)/MAXSPD)*0.6) % 6;
+    drawRunner(p, p.x, p.y, p.facing, p.animState, Math.floor(p.runFrame), alpha, false);
+
+    // speed lines when very fast
+    const spd = Math.hypot(p.vx,p.vy);
+    if (spd > 600){
+      ctx.globalAlpha = 0.3;
+      ctx.strokeStyle = p.color; ctx.lineWidth=2;
+      for (let i=0;i<4;i++){
+        const yy = p.y + 6 + i*10;
+        ctx.beginPath(); ctx.moveTo(p.x - p.facing*10, yy); ctx.lineTo(p.x - p.facing*(34+spd/30), yy); ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  ctx.restore();
+}
+
+// ----------------------------------------------------------------------------
+//  HUD
+// ----------------------------------------------------------------------------
+function fmtTime(t){
+  const m = Math.floor(t/60); const s = (t%60);
+  return (m>0? m+':' : '') + (s<10 && m>0 ? '0':'') + s.toFixed(2);
+}
+function drawHUD(){
+  // top bar timer
+  ctx.save();
+  ctx.font = '700 34px "Segoe UI", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#cfe9ff';
+  ctx.shadowBlur = 16; ctx.shadowColor = '#2cf0ff';
+  ctx.fillText(fmtTime(game.time), VW/2, 46);
+  ctx.shadowBlur = 0;
+  ctx.restore();
+
+  // per-player progress panels
+  drawProgress(P1, 24, 24, 'P1', false);
+  drawProgress(P2, VW-24-260, 24, 'P2', true);
+
+  // dash cooldown indicators near each label
+}
+function drawProgress(p, x, y, label, right){
+  const w = 260, h = 54;
+  ctx.save();
+  ctx.fillStyle = 'rgba(10,6,26,0.6)';
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = p.color; ctx.lineWidth=2;
+  ctx.shadowBlur = 12; ctx.shadowColor = p.color;
+  ctx.strokeRect(x, y, w, h);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = p.color;
+  ctx.font = '700 18px "Segoe UI",sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(label, x+12, y+24);
+
+  // progress bar (distance to finish)
+  const prog = clamp((p.x+p.w/2) / LEVEL.finishX, 0, 1);
+  const bx = x+12, by = y+34, bw = w-24, bh = 8;
+  ctx.fillStyle = 'rgba(255,255,255,0.12)';
+  ctx.fillRect(bx, by, bw, bh);
+  ctx.fillStyle = p.color;
+  ctx.shadowBlur = 8; ctx.shadowColor = p.color;
+  ctx.fillRect(bx, by, bw*prog, bh);
+  ctx.shadowBlur = 0;
+  // runner marker
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(bx + bw*prog - 2, by-2, 4, bh+4);
+
+  // checkpoint label + dash CD
+  ctx.fillStyle = '#9fb6d4';
+  ctx.font = '600 13px "Segoe UI",sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText('CP '+p.cp+'/'+(LEVEL.cps.length-1), x+w-12, y+24);
+
+  // dash cooldown pip
+  const ready = p.dashCd<=0;
+  ctx.fillStyle = ready ? '#3cffa0' : 'rgba(255,255,255,0.25)';
+  ctx.shadowBlur = ready?8:0; ctx.shadowColor='#3cffa0';
+  ctx.beginPath(); ctx.arc(x+w-90, y+18, 5, 0, Math.PI*2); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#7f95b4'; ctx.font='600 11px "Segoe UI",sans-serif';
+  ctx.fillText('DASH', x+w-100, y+22);
+
+  if (p.finished){
+    ctx.fillStyle = '#3cffa0';
+    ctx.font='700 13px "Segoe UI",sans-serif';
+    ctx.textAlign='center';
+    ctx.fillText('FINISHED '+fmtTime(p.finishTime), x+w/2, y+h+16);
+  }
+  ctx.restore();
+}
+
+// ----------------------------------------------------------------------------
+//  Screens
+// ----------------------------------------------------------------------------
+function drawTitle(){
+  drawBackground(0.016);
+  drawRain(0.016);
+
+  ctx.save();
+  ctx.textAlign='center';
+
+  // title
+  const t = performance.now()/1000;
+  const pulse = 0.85 + 0.15*Math.sin(t*2);
+  ctx.font = '900 96px "Segoe UI", Arial, sans-serif';
+  const wC = ctx.measureText('CYBER ').width;
+  const wD = ctx.measureText('DASH').width;
+  const totalW = wC + wD;
+  const startX = VW/2 - totalW/2;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#15e0ff';
+  ctx.shadowBlur = 34*pulse; ctx.shadowColor = '#15e0ff';
+  ctx.fillText('CYBER ', startX, VH/2 - 70);
+  ctx.fillStyle = '#ff3cf0';
+  ctx.shadowColor = '#ff3cf0';
+  ctx.fillText('DASH', startX + wC, VH/2 - 70);
+  ctx.textAlign = 'center';
+  ctx.shadowBlur=0;
+
+  ctx.fillStyle='#9fb6d4';
+  ctx.font='600 20px "Segoe UI",sans-serif';
+  ctx.fillText('GRAPPLE · DASH · RACE', VW/2, VH/2 - 18);
+
+  // control panels
+  drawControlCard(VW/2 - 330, VH/2 + 10, '#15e0ff', 'PLAYER 1',
+    [['Move','A / D'],['Jump','W'],['Dash','S'],['Grapple','E (hold)']]);
+  drawControlCard(VW/2 + 30, VH/2 + 10, '#ff3cf0', 'PLAYER 2',
+    [['Move','← / →'],['Jump','↑'],['Dash','↓'],['Grapple','R-Shift (hold)']]);
+
+  // press enter
+  const blink = 0.5 + 0.5*Math.sin(t*4);
+  ctx.globalAlpha = blink;
+  ctx.fillStyle = '#fff';
+  ctx.font = '700 26px "Segoe UI",sans-serif';
+  ctx.shadowBlur = 16; ctx.shadowColor='#fff';
+  ctx.fillText('PRESS ENTER TO RACE', VW/2, VH - 70);
+  ctx.shadowBlur=0; ctx.globalAlpha=1;
+  ctx.restore();
+}
+
+function drawControlCard(x, y, color, title, rows){
+  const w = 300, h = 180;
+  ctx.save();
+  ctx.fillStyle = 'rgba(10,6,26,0.7)';
+  ctx.fillRect(x,y,w,h);
+  ctx.strokeStyle = color; ctx.lineWidth = 2;
+  ctx.shadowBlur = 16; ctx.shadowColor = color;
+  ctx.strokeRect(x,y,w,h);
+  ctx.shadowBlur=0;
+  ctx.textAlign='left';
+  ctx.fillStyle = color;
+  ctx.font='800 22px "Segoe UI",sans-serif';
+  ctx.fillText(title, x+20, y+34);
+  ctx.font='600 18px "Segoe UI",sans-serif';
+  let yy = y+72;
+  for (const [k,v] of rows){
+    ctx.fillStyle = '#9fb6d4'; ctx.fillText(k, x+20, yy);
+    ctx.fillStyle = '#e8f4ff'; ctx.textAlign='right'; ctx.fillText(v, x+w-20, yy); ctx.textAlign='left';
+    yy += 28;
+  }
+  ctx.restore();
+}
+
+function drawPause(){
+  ctx.fillStyle = 'rgba(5,3,16,0.6)';
+  ctx.fillRect(0,0,VW,VH);
+  ctx.textAlign='center';
+  ctx.fillStyle='#fff';
+  ctx.font='800 60px "Segoe UI",sans-serif';
+  ctx.shadowBlur=18; ctx.shadowColor='#2cf0ff';
+  ctx.fillText('PAUSED', VW/2, VH/2);
+  ctx.shadowBlur=0;
+  ctx.font='600 20px "Segoe UI",sans-serif';
+  ctx.fillStyle='#9fb6d4';
+  ctx.fillText('Press P to resume', VW/2, VH/2+44);
+}
+
+function drawWin(){
+  drawBackground(0.016);
+  drawRain(0.016);
+  ctx.fillStyle = 'rgba(5,3,16,0.55)';
+  ctx.fillRect(0,0,VW,VH);
+  ctx.textAlign='center';
+  const w = game.winner;
+  const t = performance.now()/1000;
+  ctx.fillStyle = w.color;
+  ctx.font='900 84px "Segoe UI",sans-serif';
+  ctx.shadowBlur = 30 + 10*Math.sin(t*3); ctx.shadowColor=w.color;
+  ctx.fillText((w.idx===0?'PLAYER 1':'PLAYER 2')+' WINS!', VW/2, VH/2 - 40);
+  ctx.shadowBlur=0;
+
+  ctx.fillStyle='#e8f4ff';
+  ctx.font='700 32px "Segoe UI",sans-serif';
+  ctx.fillText('Finish time: '+fmtTime(w.finishTime), VW/2, VH/2 + 24);
+
+  const loser = w===P1?P2:P1;
+  ctx.fillStyle='#9fb6d4';
+  ctx.font='600 20px "Segoe UI",sans-serif';
+  if (loser.finished) ctx.fillText((loser.idx===0?'P1':'P2')+': '+fmtTime(loser.finishTime), VW/2, VH/2 + 58);
+
+  const blink = 0.5+0.5*Math.sin(t*4);
+  ctx.globalAlpha=blink;
+  ctx.fillStyle='#fff';
+  ctx.font='700 26px "Segoe UI",sans-serif';
+  ctx.shadowBlur=14; ctx.shadowColor='#fff';
+  ctx.fillText('PRESS R TO RACE AGAIN', VW/2, VH - 80);
+  ctx.shadowBlur=0; ctx.globalAlpha=1;
+
+  // confetti
+  if (Math.random()<0.5) spawnParticle(rand(VW*0.2,VW*0.8), -10, rand(-60,60), rand(80,260), rand(1,2), rand(3,6), Math.random()<0.5?'#15e0ff':'#ff3cf0', true, 200);
+  drawParticlesScreen();
+}
+function drawParticlesScreen(){
+  for (const p of particles){
+    const a = clamp(p.life/p.max,0,1);
+    ctx.globalAlpha=a; ctx.shadowBlur=12; ctx.shadowColor=p.color;
+    ctx.fillStyle=p.color; ctx.fillRect(p.x,p.y,p.size,p.size); ctx.shadowBlur=0;
+  }
+  ctx.globalAlpha=1;
+}
+
+// ----------------------------------------------------------------------------
+//  Main loop
+// ----------------------------------------------------------------------------
+let last = performance.now();
+function frame(now){
+  let dt = (now - last)/1000;
+  last = now;
+  if (dt > 0.05) dt = 0.05;   // clamp big gaps
+  if (dt < 0) dt = 0;
+
+  // setup transform: scale to fit + shake
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  ctx.save();
+  let shx=0, shy=0;
+  if (game.shake>0){ game.shake = Math.max(0, game.shake - dt*40); shx=rand(-game.shake,game.shake); shy=rand(-game.shake,game.shake); }
+  ctx.scale(scale, scale);
+  ctx.translate(shx, shy);
+
+  Sound.tick(dt);
+
+  if (game.state === 'title'){
+    drawTitle();
+    updateParticles(dt);
+  } else if (game.state === 'play'){
+    game.time += dt;
+    for (const p of players) updatePlayer(p, dt);
+    updateParticles(dt);
+    updateCamera(dt);
+
+    // win pending finalize
+    if (game._winPending){ game._winTimer -= dt; if (game._winTimer<=0){ game._winPending=false; } }
+
+    drawBackground(dt);
+    drawRain(dt);
+    drawWorld();
+    drawHUD();
+  } else if (game.state === 'pause'){
+    drawBackground(dt);
+    drawRain(dt);
+    drawWorld();
+    drawHUD();
+    drawPause();
+  } else if (game.state === 'win'){
+    drawWin();
+    updateParticles(dt);
+  }
+
+  // mute indicator
+  if (Sound.isMuted()){
+    ctx.fillStyle='rgba(255,80,80,0.9)'; ctx.font='600 14px "Segoe UI",sans-serif'; ctx.textAlign='left';
+    ctx.fillText('MUTED', 24, VH-20);
+  }
+
+  ctx.restore();
+  requestAnimationFrame(frame);
+}
+
+// init a level so title screen / draws have data
+LEVEL = buildLevel();
+P1 = Player(0,'#15e0ff','#15e0ff',{left:'a',right:'d',jump:'w',dash:'s',grapple:'e'});
+P2 = Player(1,'#ff3cf0','#ff3cf0',{left:'ArrowLeft',right:'ArrowRight',jump:'ArrowUp',dash:'ArrowDown',grapple:'ShiftRight'});
+players=[P1,P2];
+P1.cp=0;P2.cp=0; resetPlayer(P1); resetPlayer(P2);
+
+requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>

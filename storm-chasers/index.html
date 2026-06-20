@@ -1,0 +1,2012 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>STORM CHASERS</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: #0b1020;
+    font-family: "Trebuchet MS", "Segoe UI", system-ui, sans-serif;
+    color: #eaf2ff;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+  }
+  #game { display: block; width: 100vw; height: 100vh; }
+  #hint {
+    position: fixed; bottom: 8px; left: 0; right: 0; text-align: center;
+    font-size: 12px; color: rgba(220,235,255,0.4); pointer-events: none;
+    letter-spacing: 1px;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hint">M: mute &nbsp;•&nbsp; R: restart &nbsp;•&nbsp; Enter: start</div>
+<script>
+"use strict";
+(function () {
+// =========================================================================
+//  STORM CHASERS — 2-player co-op sky-ascent glider game
+// =========================================================================
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = Math.floor(W * DPR);
+  canvas.height = Math.floor(H * DPR);
+  canvas.style.width = W + "px";
+  canvas.style.height = H + "px";
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener("resize", resize);
+resize();
+
+// ---------------- utility ----------------
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const rand = (a, b) => a + Math.random() * (b - a);
+const randi = (a, b) => Math.floor(rand(a, b + 1));
+const TAU = Math.PI * 2;
+
+// =========================================================================
+//  AUDIO  (procedural WebAudio)
+// =========================================================================
+const Audio = (function () {
+  let actx = null, master = null, musicGain = null, ambGain = null;
+  let muted = false;
+  let started = false;
+  let windNoise = null, windFilter = null, windGain = null;
+  let musicTimer = 0;
+  let musicStep = 0;
+
+  function ensure() {
+    if (actx) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      actx = new AC();
+      master = actx.createGain();
+      master.gain.value = 0.7;
+      master.connect(actx.destination);
+      musicGain = actx.createGain();
+      musicGain.gain.value = 0.0;
+      musicGain.connect(master);
+      ambGain = actx.createGain();
+      ambGain.gain.value = 0.0;
+      ambGain.connect(master);
+      setupWind();
+    } catch (e) { actx = null; }
+  }
+
+  function setupWind() {
+    if (!actx) return;
+    // pink-ish noise buffer
+    const len = actx.sampleRate * 2;
+    const buf = actx.createBuffer(1, len, actx.sampleRate);
+    const d = buf.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i++) {
+      const white = Math.random() * 2 - 1;
+      last = (last + 0.02 * white) / 1.02;
+      d[i] = last * 3.5;
+    }
+    windNoise = actx.createBufferSource();
+    windNoise.buffer = buf;
+    windNoise.loop = true;
+    windFilter = actx.createBiquadFilter();
+    windFilter.type = "bandpass";
+    windFilter.frequency.value = 500;
+    windFilter.Q.value = 0.6;
+    windGain = actx.createGain();
+    windGain.gain.value = 0.0;
+    windNoise.connect(windFilter);
+    windFilter.connect(windGain);
+    windGain.connect(ambGain);
+    windNoise.start();
+  }
+
+  function start() {
+    ensure();
+    if (!actx) return;
+    if (actx.state === "suspended") actx.resume();
+    started = true;
+    if (musicGain) musicGain.gain.setTargetAtTime(muted ? 0 : 0.16, actx.currentTime, 0.5);
+    if (ambGain) ambGain.gain.setTargetAtTime(muted ? 0 : 0.5, actx.currentTime, 0.5);
+  }
+
+  function setMuted(m) {
+    muted = m;
+    if (!actx) return;
+    master.gain.setTargetAtTime(m ? 0 : 0.7, actx.currentTime, 0.05);
+  }
+  function toggleMute() { setMuted(!muted); return muted; }
+  function isMuted() { return muted; }
+
+  function tone(freq, dur, type, gain, when, glideTo) {
+    if (!actx || muted) return;
+    const t0 = when || actx.currentTime;
+    const o = actx.createOscillator();
+    const g = actx.createGain();
+    o.type = type || "sine";
+    o.frequency.setValueAtTime(freq, t0);
+    if (glideTo) o.frequency.exponentialRampToValueAtTime(Math.max(1, glideTo), t0 + dur);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(gain, t0 + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(master);
+    o.start(t0); o.stop(t0 + dur + 0.05);
+  }
+
+  function noiseBurst(dur, filtFreq, gain, type) {
+    if (!actx || muted) return;
+    const t0 = actx.currentTime;
+    const len = Math.floor(actx.sampleRate * dur);
+    const buf = actx.createBuffer(1, len, actx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1);
+    const src = actx.createBufferSource();
+    src.buffer = buf;
+    const f = actx.createBiquadFilter();
+    f.type = type || "lowpass";
+    f.frequency.setValueAtTime(filtFreq, t0);
+    const g = actx.createGain();
+    g.gain.setValueAtTime(gain, t0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    src.connect(f); f.connect(g); g.connect(master);
+    src.start(t0);
+  }
+
+  // --- SFX ---
+  const sfx = {
+    jump() { tone(440, 0.18, "square", 0.18, 0, 760); },
+    glide() { noiseBurst(0.45, 1800, 0.10, "bandpass"); tone(300, 0.4, "sine", 0.05, 0, 600); },
+    gust() { noiseBurst(0.7, 900, 0.13, "bandpass"); },
+    updraft() {
+      if (!actx || muted) return;
+      tone(220, 0.6, "sine", 0.10, 0, 660);
+      tone(330, 0.6, "triangle", 0.06, 0, 880);
+    },
+    collect() {
+      if (!actx || muted) return;
+      const t = actx.currentTime;
+      tone(880, 0.12, "triangle", 0.16, t);
+      tone(1320, 0.14, "triangle", 0.12, t + 0.06);
+      tone(1760, 0.16, "sine", 0.10, t + 0.12);
+    },
+    lightning() {
+      noiseBurst(0.6, 2600, 0.30, "highpass");
+      noiseBurst(0.9, 180, 0.30, "lowpass");
+      tone(70, 0.8, "sawtooth", 0.18, 0, 35);
+    },
+    hurt() { tone(200, 0.35, "sawtooth", 0.18, 0, 80); },
+    checkpoint() {
+      if (!actx || muted) return;
+      const t = actx.currentTime;
+      tone(523, 0.16, "sine", 0.12, t);
+      tone(784, 0.2, "sine", 0.12, t + 0.1);
+    },
+    win() {
+      if (!actx || muted) return;
+      const t = actx.currentTime;
+      const notes = [523, 659, 784, 1047, 1319];
+      notes.forEach((n, i) => {
+        tone(n, 0.4, "triangle", 0.16, t + i * 0.13);
+        tone(n * 2, 0.4, "sine", 0.07, t + i * 0.13);
+      });
+    },
+    over() {
+      if (!actx || muted) return;
+      const t = actx.currentTime;
+      tone(440, 0.4, "sawtooth", 0.14, t, 220);
+      tone(330, 0.5, "sawtooth", 0.12, t + 0.2, 165);
+      tone(220, 0.7, "sine", 0.12, t + 0.4, 110);
+    },
+  };
+
+  // --- background music: airy arpeggio loop ---
+  const scale = [0, 4, 7, 11, 14, 16, 19]; // major-ish
+  const roots = [55, 58, 62, 49]; // chord roots (A C# D ... )
+  function updateMusic(dt) {
+    if (!actx || !started || muted) return;
+    musicTimer -= dt;
+    if (musicTimer <= 0) {
+      musicTimer = 0.34;
+      const chord = roots[Math.floor(musicStep / 8) % roots.length];
+      const note = scale[musicStep % scale.length];
+      const freq = chord * Math.pow(2, note / 12) * 2;
+      const t = actx.currentTime;
+      // pluck
+      const o = actx.createOscillator();
+      const g = actx.createGain();
+      o.type = "triangle";
+      o.frequency.value = freq;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.14, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.6);
+      o.connect(g); g.connect(musicGain);
+      o.start(t); o.stop(t + 0.7);
+      // soft pad every 4 steps
+      if (musicStep % 4 === 0) {
+        const po = actx.createOscillator();
+        const pg = actx.createGain();
+        po.type = "sine";
+        po.frequency.value = chord * 2;
+        pg.gain.setValueAtTime(0.0001, t);
+        pg.gain.exponentialRampToValueAtTime(0.07, t + 0.3);
+        pg.gain.exponentialRampToValueAtTime(0.0001, t + 1.4);
+        po.connect(pg); pg.connect(musicGain);
+        po.start(t); po.stop(t + 1.5);
+      }
+      musicStep++;
+    }
+  }
+
+  function setWindIntensity(amt) {
+    if (!windGain || !actx) return;
+    const target = muted ? 0 : clamp(amt, 0, 1) * 0.5;
+    windGain.gain.setTargetAtTime(target, actx.currentTime, 0.25);
+    if (windFilter) windFilter.frequency.setTargetAtTime(380 + amt * 700, actx.currentTime, 0.3);
+  }
+
+  return { start, toggleMute, isMuted, setMuted, sfx, updateMusic, setWindIntensity };
+})();
+
+// =========================================================================
+//  INPUT
+// =========================================================================
+const keys = {};
+const justPressed = {};
+window.addEventListener("keydown", (e) => {
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if (!keys[k]) justPressed[k] = true;
+  keys[k] = true;
+  // prevent scroll for game keys
+  if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," "].includes(e.key)) e.preventDefault();
+  handleMeta(k, e);
+});
+window.addEventListener("keyup", (e) => {
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  keys[k] = false;
+});
+function consume(k) { if (justPressed[k]) { justPressed[k] = false; return true; } return false; }
+function clearJust() { for (const k in justPressed) justPressed[k] = false; }
+
+window.addEventListener("blur", () => {
+  for (const k in keys) keys[k] = false;
+  if (game.state === "playing") game.paused = true;
+});
+window.addEventListener("focus", () => { game.paused = false; });
+
+function handleMeta(k, e) {
+  if (k === "m") {
+    const m = Audio.toggleMute();
+    game.muteFlash = 1;
+  }
+  if (k === "Enter") {
+    Audio.start();
+    if (game.state === "start") startGame();
+  }
+  if (k === "r") {
+    if (game.state === "win" || game.state === "over") {
+      Audio.start();
+      startGame();
+    }
+  }
+}
+
+// =========================================================================
+//  LEVEL DESIGN
+//  World coordinates: y increases downward; we ascend by going to lower y.
+//  Ground/spawn near y=0, goal near top (large negative y).
+// =========================================================================
+const WORLD_W = 1400;
+let platforms = [];
+let shards = [];
+let windZones = [];
+let updrafts = [];
+let hazards = [];
+let goal = null;
+let topY = 0, bottomY = 0;
+
+function buildLevel() {
+  platforms = [];
+  shards = [];
+  windZones = [];
+  updrafts = [];
+  hazards = [];
+
+  // helper to add cloud platform
+  function plat(x, y, w, opts) {
+    const p = {
+      x, y, w, h: 26,
+      checkpoint: !!(opts && opts.cp),
+      lightning: !!(opts && opts.lightning),
+      lt: 0, ltState: "idle", ltTimer: rand(2, 5),
+      island: !!(opts && opts.island),
+    };
+    platforms.push(p);
+    return p;
+  }
+
+  // starting big island
+  plat(560, 200, 280, { cp: true, island: true });
+
+  // -- ascent layout (going up = decreasing y) --
+  plat(280, 60, 150);
+  plat(820, 20, 150);
+  plat(550, -120, 140, { cp: true });
+  plat(180, -240, 130, { lightning: true });
+  plat(900, -260, 150);
+  plat(560, -400, 150, { cp: true, island: true });
+  plat(220, -540, 130);
+  plat(880, -560, 130, { lightning: true });
+  plat(520, -700, 160, { cp: true });
+  plat(160, -840, 120);
+  plat(940, -860, 120);
+  plat(560, -1000, 150, { cp: true, island: true });
+  plat(260, -1150, 130, { lightning: true });
+  plat(860, -1160, 130);
+  plat(540, -1320, 150, { cp: true });
+  plat(180, -1470, 120);
+  plat(920, -1490, 120, { lightning: true });
+  plat(560, -1650, 200, { cp: true, island: true }); // final approach
+
+  // wind zones: {x,y,w,h, dir(+1 right/-1 left), strength}
+  windZones.push({ x: 380, y: -180, w: 480, h: 200, dir: 1, strength: 220, phase: 0 });
+  windZones.push({ x: 120, y: -480, w: 520, h: 220, dir: -1, strength: 250, phase: 1 });
+  windZones.push({ x: 500, y: -780, w: 560, h: 220, dir: 1, strength: 260, phase: 2 });
+  windZones.push({ x: 100, y: -1100, w: 560, h: 240, dir: -1, strength: 280, phase: 1.5 });
+  windZones.push({ x: 460, y: -1430, w: 600, h: 240, dir: 1, strength: 300, phase: 0.5 });
+
+  // updrafts: vertical columns {x, yTop, yBottom, w, strength}
+  updrafts.push({ x: 700, yTop: -160, yBottom: 200, w: 90, strength: 760 });
+  updrafts.push({ x: 1000, yTop: -560, yBottom: -240, w: 90, strength: 800 });
+  updrafts.push({ x: 230, yTop: -980, yBottom: -600, w: 90, strength: 820 });
+  updrafts.push({ x: 820, yTop: -1320, yBottom: -940, w: 90, strength: 860 });
+  updrafts.push({ x: 380, yTop: -1640, yBottom: -1280, w: 90, strength: 900 });
+
+  // spinning storm hazards {x,y,r,angle,spin,armLen}
+  hazards.push({ x: 530, y: -330, r: 14, angle: 0, spin: 2.2, armLen: 70 });
+  hazards.push({ x: 760, y: -900, r: 14, angle: 1, spin: -2.6, armLen: 80 });
+  hazards.push({ x: 360, y: -1250, r: 14, angle: 2, spin: 2.8, armLen: 85 });
+
+  // star-shards above/around platforms
+  function shard(x, y) { shards.push({ x, y, taken: false, t: rand(0, TAU), spark: 0 }); }
+  shard(355, 10); shard(895, -30);
+  shard(620, -170); shard(700, 60);
+  shard(245, -290); shard(975, -310);
+  shard(630, -450); shard(1000, -400);
+  shard(285, -590); shard(945, -610);
+  shard(595, -750); shard(820, -990);
+  shard(630, -1050); shard(325, -1200);
+  shard(925, -1210); shard(615, -1370);
+  shard(245, -1520); shard(985, -1540);
+  shard(380, -1690); shard(660, -1700);
+
+  // goal: storm eye at very top
+  goal = { x: 560, y: -1700, w: 200, t: 0 };
+
+  topY = -1820;
+  bottomY = 360;
+}
+
+// =========================================================================
+//  PLAYER
+// =========================================================================
+function makePlayer(idx, x, y, controls, palette) {
+  return {
+    idx, x, y, w: 26, h: 36,
+    vx: 0, vy: 0,
+    facing: 1,
+    onGround: false,
+    coyote: 0,
+    jumpBuffer: 0,
+    jumpHeld: false,
+    gliding: false,
+    glideOpen: 0,       // 0..1 anim of glider opening
+    controls,
+    palette,
+    animT: 0,
+    runFrame: 0,
+    state: "idle",      // idle/run/jump/fall/glide
+    scarf: [],          // trailing scarf points
+    checkpoint: { x, y },
+    spawn: { x, y },
+    respawnT: 0,
+    invuln: 0,
+    blownT: 0,          // gust-blown pose timer
+    alive: true,
+  };
+}
+
+let p1, p2, players = [];
+
+// =========================================================================
+//  PARTICLES
+// =========================================================================
+let particles = [];
+function spawnParticle(p) { particles.push(p); }
+function puff(x, y, n, col) {
+  for (let i = 0; i < n; i++) {
+    spawnParticle({
+      x, y, vx: rand(-40, 40), vy: rand(-50, 10),
+      life: rand(0.4, 0.9), max: 0.9, r: rand(4, 10),
+      col: col || "rgba(255,255,255,0.8)", type: "puff", grav: -10,
+    });
+  }
+}
+function sparkle(x, y, col) {
+  for (let i = 0; i < 10; i++) {
+    const a = rand(0, TAU), sp = rand(40, 140);
+    spawnParticle({
+      x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+      life: rand(0.4, 0.8), max: 0.8, r: rand(1.5, 3.5),
+      col: col || "#ffe680", type: "spark", grav: 60,
+    });
+  }
+}
+function feather(x, y) {
+  spawnParticle({
+    x, y, vx: rand(-20, 20), vy: rand(-30, 30),
+    life: rand(2, 4), max: 4, r: rand(3, 6),
+    col: Math.random() < 0.5 ? "rgba(255,255,255,0.7)" : "rgba(190,220,255,0.6)",
+    type: "feather", rot: rand(0, TAU), spin: rand(-2, 2), sway: rand(0.5, 1.5), phase: rand(0, TAU),
+  });
+}
+// ambient wind streaks
+let streaks = [];
+function spawnStreak(camX, camY) {
+  // global wind direction from level (use sign of nearest wind)
+  const dir = game.windDir || 1;
+  streaks.push({
+    x: camX - 100 + (dir > 0 ? -200 : W + 200) + rand(-50, 50),
+    wx: 0,
+    y: camY + rand(-100, H + 100),
+    len: rand(40, 110),
+    speed: rand(260, 520) * dir,
+    life: rand(0.6, 1.4), max: 1.4,
+    a: rand(0.1, 0.35),
+  });
+}
+
+// =========================================================================
+//  GAME STATE
+// =========================================================================
+const game = {
+  state: "start",     // start/playing/win/over
+  paused: false,
+  lives: 5,
+  score: 0,
+  cam: { x: 560, y: 0, shake: 0 },
+  windDir: 1,
+  windStrength: 0,
+  globalWindPhase: 0,
+  muteFlash: 0,
+  flash: 0,
+  time: 0,
+  reachedGoal: 0,
+  streakTimer: 0,
+  bestHeight: 0,
+};
+
+function startGame() {
+  buildLevel();
+  game.state = "playing";
+  game.paused = false;
+  game.lives = 5;
+  game.score = 0;
+  game.cam = { x: WORLD_W / 2, y: 100, shake: 0 };
+  game.flash = 0;
+  game.time = 0;
+  game.reachedGoal = 0;
+  game.bestHeight = 0;
+  particles = [];
+  streaks = [];
+
+  p1 = makePlayer(0, 500, 150, {
+    left: "a", right: "d", jump: "w", glide1: "s", glide2: "e",
+  }, palettes[0]);
+  p2 = makePlayer(1, 620, 150, {
+    left: "ArrowLeft", right: "ArrowRight", jump: "ArrowUp", glide1: "ArrowDown", glide2: "Shift",
+  }, palettes[1]);
+  players = [p1, p2];
+  // init scarf
+  for (const p of players) {
+    p.scarf = [];
+    for (let i = 0; i < 8; i++) p.scarf.push({ x: p.x, y: p.y });
+  }
+}
+
+const palettes = [
+  { // P1 yellow aviator
+    body: "#ffd23f", bodyDark: "#e0a500", scarf: "#ff5a4d", scarfDark: "#d8392c",
+    skin: "#ffd9b3", goggle: "#7fd4ff", glider: "#ffe27a", gliderEdge: "#c99700",
+    cape: "#ff8c42",
+  },
+  { // P2 blue aviator
+    body: "#4ea8ff", bodyDark: "#2b6fd1", scarf: "#aef0ff", scarfDark: "#5fc6e8",
+    skin: "#ffd9b3", goggle: "#ffd23f", glider: "#7fc4ff", gliderEdge: "#2b6fd1",
+    cape: "#7b6bff",
+  },
+];
+
+// =========================================================================
+//  PHYSICS CONSTANTS
+// =========================================================================
+const GRAV = 1500;
+const GLIDE_GRAV = 360;       // reduced gravity while gliding
+const MOVE_ACC = 1600;
+const AIR_ACC = 1100;
+const MAX_RUN = 230;
+const MAX_AIR = 250;
+const GLIDE_DRIFT_ACC = 900;  // horizontal control while gliding
+const MAX_GLIDE_X = 300;
+const FRICTION = 1900;
+const AIR_FRICTION = 260;
+const JUMP_V = 540;
+const JUMP_CUT = 0.45;
+const MAX_FALL = 720;
+const GLIDE_MAX_FALL = 165;   // terminal velocity while gliding (slow)
+const COYOTE = 0.10;
+const JUMP_BUF = 0.12;
+
+// =========================================================================
+//  UPDATE
+// =========================================================================
+function update(dt) {
+  game.time += dt;
+  game.muteFlash = Math.max(0, game.muteFlash - dt * 2);
+  game.flash = Math.max(0, game.flash - dt * 2.4);
+  game.globalWindPhase += dt;
+
+  if (game.state !== "playing" || game.paused) {
+    // still animate background-ish particles slowly
+    updateParticles(dt);
+    return;
+  }
+
+  // --- compute global wind (for ambience + indicator) from active zones near players ---
+  let netWind = 0, strongest = 0;
+  const midX = (p1.x + p2.x) / 2, midY = (p1.y + p2.y) / 2;
+  for (const z of windZones) {
+    const gust = gustFactor(z);
+    if (midY > z.y && midY < z.y + z.h) {
+      netWind += z.dir * gust;
+      strongest = Math.max(strongest, gust);
+    }
+  }
+  game.windDir = netWind >= 0 ? 1 : -1;
+  game.windStrength = strongest;
+  Audio.setWindIntensity(0.2 + strongest * 0.8);
+
+  // --- update players ---
+  let aliveCount = 0;
+  for (const p of players) {
+    updatePlayer(p, dt);
+    if (p.alive) aliveCount++;
+  }
+
+  // --- hazards spin ---
+  for (const hz of hazards) hz.angle += hz.spin * dt;
+
+  // --- lightning platforms ---
+  for (const pl of platforms) updateLightning(pl, dt);
+
+  // --- shards ---
+  for (const s of shards) {
+    if (s.taken) continue;
+    s.t += dt * 3;
+    s.spark = Math.max(0, s.spark - dt);
+    for (const p of players) {
+      if (!p.alive) continue;
+      const dx = (p.x + p.w / 2) - s.x, dy = (p.y + p.h / 2) - s.y;
+      if (dx * dx + dy * dy < 30 * 30) {
+        s.taken = true;
+        game.score += 100;
+        sparkle(s.x, s.y, "#ffe680");
+        Audio.sfx.collect();
+        break;
+      }
+    }
+  }
+
+  // --- goal check: both players near goal ---
+  if (goal) {
+    goal.t += dt;
+    let bothAtGoal = true;
+    for (const p of players) {
+      const dx = (p.x + p.w / 2) - goal.x;
+      const dy = (p.y + p.h / 2) - (goal.y);
+      if (!(Math.abs(dx) < goal.w / 2 + 20 && Math.abs(dy) < 120) || !p.alive) bothAtGoal = false;
+    }
+    if (bothAtGoal) {
+      game.reachedGoal += dt;
+      if (game.reachedGoal > 0.4) { winGame(); }
+    } else {
+      game.reachedGoal = Math.max(0, game.reachedGoal - dt);
+    }
+  }
+
+  // --- height tracking ---
+  const h = Math.max(0, Math.floor((bottomY - midY) / 6));
+  game.bestHeight = Math.max(game.bestHeight, h);
+
+  // --- camera frames both players ---
+  updateCamera(dt);
+
+  // --- ambient streaks ---
+  game.streakTimer -= dt;
+  const streakRate = 0.05 - game.windStrength * 0.04;
+  if (game.streakTimer <= 0) {
+    game.streakTimer = Math.max(0.02, streakRate);
+    spawnStreak(game.cam.x, game.cam.y);
+  }
+  updateStreaks(dt);
+  updateParticles(dt);
+
+  // --- ambient feathers ---
+  if (Math.random() < 0.4 * dt * 60 * 0.05) {
+    feather(game.cam.x + rand(-W / 2, W / 2), game.cam.y - H / 2 - 10);
+  }
+
+  if (game.lives <= 0) overGame();
+}
+
+function gustFactor(z) {
+  // 0..1 telegraphed pulse; gust peaks periodically
+  const s = Math.sin(game.globalWindPhase * 0.9 + z.phase) * 0.5 + 0.5;
+  // make it pulse: emphasize peaks
+  return Math.pow(s, 1.6);
+}
+
+function updateLightning(pl, dt) {
+  if (!pl.lightning) return;
+  pl.ltTimer -= dt;
+  if (pl.ltState === "idle") {
+    pl.lt = 0;
+    if (pl.ltTimer <= 0) { pl.ltState = "charge"; pl.ltTimer = 1.1; }
+  } else if (pl.ltState === "charge") {
+    pl.lt = 1 - pl.ltTimer / 1.1; // 0..1 telegraph flicker
+    if (pl.ltTimer <= 0) {
+      pl.ltState = "strike"; pl.ltTimer = 0.18;
+      // strike!
+      Audio.sfx.lightning();
+      game.flash = 1;
+      game.cam.shake = Math.min(18, game.cam.shake + 14);
+      // damage players on/above this cloud
+      for (const p of players) {
+        if (!p.alive || p.invuln > 0) continue;
+        const px = p.x + p.w / 2;
+        if (px > pl.x && px < pl.x + pl.w && p.y < pl.y + 10 && p.y > pl.y - 220) {
+          hurtPlayer(p);
+        }
+      }
+      // bolt particles
+      for (let i = 0; i < 14; i++) {
+        spawnParticle({
+          x: pl.x + pl.w / 2 + rand(-30, 30), y: pl.y - rand(0, 200),
+          vx: rand(-40, 40), vy: rand(-30, 30), life: 0.3, max: 0.3, r: rand(1, 3),
+          col: "#d6b3ff", type: "spark", grav: 0,
+        });
+      }
+    }
+  } else if (pl.ltState === "strike") {
+    pl.lt = 1;
+    if (pl.ltTimer <= 0) { pl.ltState = "idle"; pl.ltTimer = rand(2.6, 4.6); }
+  }
+}
+
+function updatePlayer(p, dt) {
+  if (!p.alive) {
+    p.respawnT -= dt;
+    if (p.respawnT <= 0) respawnPlayer(p);
+    return;
+  }
+  p.invuln = Math.max(0, p.invuln - dt);
+  p.blownT = Math.max(0, p.blownT - dt);
+  const c = p.controls;
+
+  const left = keys[c.left];
+  const right = keys[c.right];
+  const wantGlide = keys[c.glide1] || keys[c.glide2];
+
+  // horizontal input
+  let dir = 0;
+  if (left) dir -= 1;
+  if (right) dir += 1;
+
+  // --- gliding state ---
+  const canGlide = !p.onGround && p.vy > -40 && wantGlide;
+  if (canGlide && !p.gliding) {
+    p.gliding = true;
+    Audio.sfx.glide();
+    puff(p.x + p.w / 2, p.y + p.h, 5, "rgba(255,255,255,0.7)");
+  }
+  if (!wantGlide || p.onGround || p.vy < -120) p.gliding = false;
+  p.glideOpen = clamp(p.glideOpen + (p.gliding ? 8 : -10) * dt, 0, 1);
+
+  // --- horizontal movement ---
+  if (p.onGround) {
+    if (dir !== 0) {
+      p.vx += dir * MOVE_ACC * dt;
+      p.vx = clamp(p.vx, -MAX_RUN, MAX_RUN);
+      p.facing = dir;
+    } else {
+      // friction
+      const f = FRICTION * dt;
+      if (p.vx > 0) p.vx = Math.max(0, p.vx - f);
+      else if (p.vx < 0) p.vx = Math.min(0, p.vx + f);
+    }
+  } else {
+    const acc = p.gliding ? GLIDE_DRIFT_ACC : AIR_ACC;
+    const maxx = p.gliding ? MAX_GLIDE_X : MAX_AIR;
+    if (dir !== 0) {
+      p.vx += dir * acc * dt;
+      p.vx = clamp(p.vx, -maxx, maxx);
+      p.facing = dir;
+    } else if (!p.gliding) {
+      const f = AIR_FRICTION * dt;
+      if (p.vx > 0) p.vx = Math.max(0, p.vx - f);
+      else if (p.vx < 0) p.vx = Math.min(0, p.vx + f);
+    }
+  }
+
+  // --- jump (coyote + buffer + variable) ---
+  if (consume(c.jump)) p.jumpBuffer = JUMP_BUF;
+  p.jumpBuffer = Math.max(0, p.jumpBuffer - dt);
+  p.coyote = p.onGround ? COYOTE : Math.max(0, p.coyote - dt);
+
+  if (p.jumpBuffer > 0 && p.coyote > 0) {
+    p.vy = -JUMP_V;
+    p.onGround = false;
+    p.coyote = 0;
+    p.jumpBuffer = 0;
+    p.jumpHeld = true;
+    Audio.sfx.jump();
+    puff(p.x + p.w / 2, p.y + p.h, 6, "rgba(255,255,255,0.85)");
+  }
+  // variable jump cut
+  if (p.jumpHeld && !keys[c.jump]) {
+    if (p.vy < 0) p.vy *= JUMP_CUT;
+    p.jumpHeld = false;
+  }
+  if (p.vy >= 0) p.jumpHeld = false;
+
+  // --- gravity ---
+  const g = p.gliding ? GLIDE_GRAV : GRAV;
+  p.vy += g * dt;
+  const maxFall = p.gliding ? GLIDE_MAX_FALL : MAX_FALL;
+  if (p.vy > maxFall) p.vy = maxFall;
+
+  // --- wind zones push ---
+  let windPushed = false;
+  for (const z of windZones) {
+    if (p.x + p.w / 2 > z.x && p.x + p.w / 2 < z.x + z.w &&
+        p.y + p.h / 2 > z.y && p.y + p.h / 2 < z.y + z.h) {
+      const gust = gustFactor(z);
+      // gliding catches the wind much more strongly
+      const catchMul = p.gliding ? 1.6 : 0.45;
+      const push = z.dir * z.strength * gust * catchMul * dt;
+      p.vx += push;
+      p.vx = clamp(p.vx, -MAX_GLIDE_X - 120, MAX_GLIDE_X + 120);
+      if (gust > 0.55 && Math.abs(push) > 1.2) {
+        windPushed = true;
+        if (Math.random() < 0.3) feather(p.x + rand(0, p.w), p.y + rand(0, p.h));
+      }
+    }
+  }
+  if (windPushed) p.blownT = 0.2;
+
+  // --- updrafts (vertical lift, much stronger while gliding) ---
+  for (const u of updrafts) {
+    const cx = p.x + p.w / 2;
+    if (cx > u.x - u.w / 2 && cx < u.x + u.w / 2 &&
+        p.y + p.h > u.yTop && p.y < u.yBottom) {
+      const liftMul = p.gliding ? 1.0 : 0.35;
+      p.vy -= u.strength * liftMul * dt;
+      if (p.gliding && p.vy < -260) p.vy = -260;
+      else if (!p.gliding && p.vy < -120) p.vy = -120;
+      // updraft puffs
+      if (Math.random() < 0.5) {
+        spawnParticle({
+          x: u.x + rand(-u.w / 2, u.w / 2), y: p.y + rand(-10, 30),
+          vx: rand(-15, 15), vy: rand(-120, -60), life: rand(0.5, 1), max: 1, r: rand(3, 7),
+          col: "rgba(200,230,255,0.5)", type: "puff", grav: -30,
+        });
+      }
+      if (!u._sfxT || game.time - u._sfxT > 0.7) { Audio.sfx.updraft(); u._sfxT = game.time; }
+    }
+  }
+
+  // --- integrate + collide ---
+  moveAndCollide(p, dt);
+
+  // --- spinning hazards ---
+  for (const hz of hazards) {
+    const cx = p.x + p.w / 2, cy = p.y + p.h / 2;
+    const dx = cx - hz.x, dy = cy - hz.y;
+    if (dx * dx + dy * dy < (hz.armLen + 16) * (hz.armLen + 16) && p.invuln <= 0) {
+      // check against rotating arms (4 arms)
+      for (let a = 0; a < 4; a++) {
+        const ang = hz.angle + a * Math.PI / 2;
+        const ex = hz.x + Math.cos(ang) * hz.armLen;
+        const ey = hz.y + Math.sin(ang) * hz.armLen;
+        // distance point-to-segment center->tip
+        const t = clamp(((cx - hz.x) * (ex - hz.x) + (cy - hz.y) * (ey - hz.y)) /
+                        (hz.armLen * hz.armLen || 1), 0, 1);
+        const px = hz.x + (ex - hz.x) * t, py = hz.y + (ey - hz.y) * t;
+        const ddx = cx - px, ddy = cy - py;
+        if (ddx * ddx + ddy * ddy < 18 * 18) { hurtPlayer(p); break; }
+      }
+    }
+  }
+
+  // --- fell off the bottom of the world ---
+  if (p.y > bottomY + 240) {
+    hurtPlayer(p, true);
+  }
+
+  // --- animation state ---
+  p.animT += dt;
+  if (p.gliding) p.state = "glide";
+  else if (!p.onGround) p.state = p.vy < -20 ? "jump" : "fall";
+  else if (Math.abs(p.vx) > 25) p.state = "run";
+  else p.state = "idle";
+  if (p.state === "run") {
+    p.runFrame = Math.floor(p.animT * 12 * (Math.abs(p.vx) / MAX_RUN + 0.4)) % 6;
+  }
+
+  // --- scarf trail physics ---
+  updateScarf(p, dt);
+}
+
+function updateScarf(p, dt) {
+  const anchorX = p.x + p.w / 2 - p.facing * 6;
+  const anchorY = p.y + 11;
+  const windX = -p.facing * 30 - p.vx * 0.25 + (game.windDir * game.windStrength * 60);
+  p.scarf[0].x = anchorX;
+  p.scarf[0].y = anchorY;
+  for (let i = 1; i < p.scarf.length; i++) {
+    const seg = p.scarf[i], prev = p.scarf[i - 1];
+    seg.x += (prev.x - seg.x) * Math.min(1, 18 * dt) + windX * dt * 0.8;
+    seg.y += (prev.y - seg.y) * Math.min(1, 18 * dt) + Math.sin(game.time * 6 + i) * 14 * dt + 18 * dt;
+    // keep length-ish
+    const dx = seg.x - prev.x, dy = seg.y - prev.y;
+    const d = Math.hypot(dx, dy) || 1;
+    const want = 6;
+    seg.x = prev.x + dx / d * want;
+    seg.y = prev.y + dy / d * want;
+  }
+}
+
+function moveAndCollide(p, dt) {
+  // horizontal
+  p.x += p.vx * dt;
+  if (p.x < 0) { p.x = 0; p.vx = 0; }
+  if (p.x + p.w > WORLD_W) { p.x = WORLD_W - p.w; p.vx = 0; }
+
+  // vertical
+  const prevBottom = p.y + p.h;
+  p.y += p.vy * dt;
+  p.onGround = false;
+
+  for (const pl of platforms) {
+    // one-way platform: land only when falling and was above
+    if (p.vy >= 0) {
+      const within = p.x + p.w > pl.x + 4 && p.x < pl.x + pl.w - 4;
+      const newBottom = p.y + p.h;
+      if (within && prevBottom <= pl.y + 8 && newBottom >= pl.y && newBottom <= pl.y + pl.h + 4) {
+        p.y = pl.y - p.h;
+        p.vy = 0;
+        p.onGround = true;
+        // checkpoint
+        if (pl.checkpoint && (p.checkpoint.x !== pl.x || p.checkpoint.y !== pl.y)) {
+          p.checkpoint = { x: pl.x + pl.w / 2 - p.w / 2, y: pl.y - p.h };
+          Audio.sfx.checkpoint();
+          sparkle(pl.x + pl.w / 2, pl.y, "#9fffcf");
+        }
+        break;
+      }
+    }
+  }
+}
+
+function hurtPlayer(p, fell) {
+  if (p.invuln > 0 || !p.alive) return;
+  p.alive = false;
+  p.respawnT = 1.0;
+  game.lives--;
+  Audio.sfx.hurt();
+  game.cam.shake = Math.min(16, game.cam.shake + 10);
+  puff(p.x + p.w / 2, p.y + p.h / 2, 12, "rgba(255,160,160,0.8)");
+  for (let i = 0; i < 8; i++) feather(p.x + rand(0, p.w), p.y + rand(0, p.h));
+}
+
+function respawnPlayer(p) {
+  const cp = p.checkpoint;
+  p.x = cp.x; p.y = cp.y;
+  p.vx = 0; p.vy = 0;
+  p.alive = true;
+  p.invuln = 1.4;
+  p.gliding = false;
+  p.glideOpen = 0;
+  for (const s of p.scarf) { s.x = p.x; s.y = p.y; }
+  puff(p.x + p.w / 2, p.y + p.h / 2, 10, "rgba(180,220,255,0.8)");
+}
+
+function updateCamera(dt) {
+  const aliveP = players.filter(p => p.alive);
+  const list = aliveP.length ? aliveP : players;
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const p of list) {
+    minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x + p.w);
+    minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y + p.h);
+  }
+  const tx = (minX + maxX) / 2;
+  const ty = (minY + maxY) / 2 - 40;
+  game.cam.x += (tx - game.cam.x) * Math.min(1, 6 * dt);
+  game.cam.y += (ty - game.cam.y) * Math.min(1, 5 * dt);
+  // clamp camera horizontally to world
+  game.cam.x = clamp(game.cam.x, W / 2, WORLD_W - W / 2);
+  if (W >= WORLD_W) game.cam.x = WORLD_W / 2;
+  game.cam.shake = Math.max(0, game.cam.shake - dt * 36);
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const pt = particles[i];
+    pt.life -= dt;
+    if (pt.life <= 0) { particles.splice(i, 1); continue; }
+    if (pt.type === "feather") {
+      pt.phase += dt * pt.sway;
+      pt.x += pt.vx * dt + Math.sin(pt.phase) * 20 * dt + game.windDir * game.windStrength * 30 * dt;
+      pt.y += pt.vy * dt + 18 * dt;
+      pt.rot += pt.spin * dt;
+    } else {
+      pt.vy += (pt.grav || 0) * dt;
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+    }
+  }
+  if (particles.length > 600) particles.splice(0, particles.length - 600);
+}
+
+function updateStreaks(dt) {
+  for (let i = streaks.length - 1; i >= 0; i--) {
+    const s = streaks[i];
+    s.life -= dt;
+    s.x += s.speed * dt;
+    if (s.life <= 0) { streaks.splice(i, 1); }
+  }
+  if (streaks.length > 200) streaks.splice(0, streaks.length - 200);
+}
+
+function winGame() {
+  game.state = "win";
+  Audio.sfx.win();
+  for (let i = 0; i < 40; i++) sparkle(goal.x + rand(-80, 80), goal.y + rand(-60, 60), "#ffe680");
+}
+function overGame() {
+  game.state = "over";
+  Audio.sfx.over();
+}
+
+// =========================================================================
+//  RENDER
+// =========================================================================
+function worldToScreen(wx, wy) {
+  return {
+    x: wx - game.cam.x + W / 2 + shakeX,
+    y: wy - game.cam.y + H / 2 + shakeY,
+  };
+}
+let shakeX = 0, shakeY = 0;
+
+function render() {
+  // shake
+  if (game.cam.shake > 0.1) {
+    shakeX = rand(-1, 1) * game.cam.shake;
+    shakeY = rand(-1, 1) * game.cam.shake;
+  } else { shakeX = 0; shakeY = 0; }
+
+  drawSky();
+  drawParallaxClouds();
+
+  if (game.state === "start") { drawStart(); return; }
+
+  drawUpdrafts();
+  drawWindZones();
+  drawStreaks();
+  drawGoal();
+  drawPlatforms();
+  drawHazards();
+  drawShards();
+  drawParticles();
+  for (const p of players) drawPlayer(p);
+  drawForegroundWisps();
+
+  // lightning flash overlay
+  if (game.flash > 0.01) {
+    ctx.fillStyle = "rgba(220,210,255," + (game.flash * 0.55) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  drawHUD();
+
+  if (game.state === "win") drawWin();
+  if (game.state === "over") drawOver();
+  if (game.paused && game.state === "playing") drawPaused();
+
+  // mute indicator
+  if (game.muteFlash > 0 || Audio.isMuted()) {
+    ctx.globalAlpha = Audio.isMuted() ? 0.9 : game.muteFlash;
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold 14px sans-serif";
+    ctx.textAlign = "right";
+    ctx.fillText(Audio.isMuted() ? "♪ MUTED" : "♪ SOUND ON", W - 16, H - 16);
+    ctx.globalAlpha = 1;
+    ctx.textAlign = "left";
+  }
+}
+
+// --- sky gradient: changes with altitude (golden low -> stormy high) ---
+function altitudeFactor() {
+  // 0 at bottom, 1 at top
+  const f = (bottomY - game.cam.y) / (bottomY - topY);
+  return clamp(f, 0, 1);
+}
+
+function drawSky() {
+  const f = game.state === "start" ? 0.15 : altitudeFactor();
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  // top of screen
+  const top = mixColor([46, 56, 110], [22, 18, 40], f);       // blue -> dark storm
+  const mid = mixColor([120, 170, 240], [60, 56, 96], f);
+  const low = mixColor([220, 210, 180], [90, 86, 120], f);     // golden -> grey
+  g.addColorStop(0, rgb(top));
+  g.addColorStop(0.5, rgb(mid));
+  g.addColorStop(1, rgb(low));
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // sun glow (parallax, lower-left, fades as you climb)
+  const sunF = 1 - f;
+  if (sunF > 0.02) {
+    const sx = W * 0.22 - (game.cam.x * 0.04);
+    const sy = H * 0.7 - (game.cam.y * 0.05);
+    const rg = ctx.createRadialGradient(sx, sy, 0, sx, sy, 320);
+    rg.addColorStop(0, "rgba(255,240,200," + (0.6 * sunF) + ")");
+    rg.addColorStop(0.4, "rgba(255,210,140," + (0.3 * sunF) + ")");
+    rg.addColorStop(1, "rgba(255,200,120,0)");
+    ctx.fillStyle = rg;
+    ctx.fillRect(0, 0, W, H);
+    ctx.beginPath();
+    ctx.arc(sx, sy, 46, 0, TAU);
+    ctx.fillStyle = "rgba(255,248,224," + (0.9 * sunF) + ")";
+    ctx.fill();
+  }
+  // distant lightning glow high up
+  if (f > 0.5 && Math.random() < 0.004) game.flash = Math.max(game.flash, 0.25);
+}
+
+function mixColor(a, b, t) {
+  return [
+    Math.round(lerp(a[0], b[0], t)),
+    Math.round(lerp(a[1], b[1], t)),
+    Math.round(lerp(a[2], b[2], t)),
+  ];
+}
+function rgb(c) { return "rgb(" + c[0] + "," + c[1] + "," + c[2] + ")"; }
+
+// parallax cloud banks (procedural, scroll with camera at different rates)
+const cloudBank = [];
+(function initClouds() {
+  for (let i = 0; i < 60; i++) {
+    cloudBank.push({
+      x: rand(0, WORLD_W * 1.2),
+      y: rand(topY - 200, bottomY + 200),
+      s: rand(0.6, 1.8),
+      layer: randi(0, 2),
+      bright: rand(0.5, 1),
+    });
+  }
+})();
+
+function drawParallaxClouds() {
+  const layers = [
+    { par: 0.25, alpha: 0.18, scale: 1.6 },  // distant
+    { par: 0.5, alpha: 0.3, scale: 1.1 },    // mid
+    { par: 0.75, alpha: 0.42, scale: 0.85 }, // near-mid
+  ];
+  const f = game.state === "start" ? 0.15 : altitudeFactor();
+  for (let li = 0; li < layers.length; li++) {
+    const L = layers[li];
+    for (const c of cloudBank) {
+      if (c.layer !== li) continue;
+      const sx = (c.x - game.cam.x * L.par) % (WORLD_W * 1.2);
+      let px = sx;
+      if (px < -300) px += WORLD_W * 1.2;
+      if (px > WORLD_W * 1.2 - 300) {} // ok
+      const py = (c.y - game.cam.y * L.par) + H / 2;
+      if (py < -200 || py > H + 200) continue;
+      const tint = lerp(255, 150, f);
+      const tint2 = lerp(240, 120, f);
+      drawCloudShape(px + W / 2 - WORLD_W * 0.3, py, c.s * L.scale,
+        "rgba(" + Math.round(tint) + "," + Math.round(tint) + "," + Math.round(tint2) + "," + (L.alpha * c.bright) + ")");
+    }
+  }
+}
+
+function drawCloudShape(x, y, s, col) {
+  ctx.fillStyle = col;
+  ctx.beginPath();
+  ctx.ellipse(x, y, 60 * s, 30 * s, 0, 0, TAU);
+  ctx.ellipse(x - 45 * s, y + 8 * s, 40 * s, 24 * s, 0, 0, TAU);
+  ctx.ellipse(x + 45 * s, y + 6 * s, 44 * s, 26 * s, 0, 0, TAU);
+  ctx.ellipse(x - 10 * s, y - 18 * s, 38 * s, 26 * s, 0, 0, TAU);
+  ctx.ellipse(x + 22 * s, y - 14 * s, 34 * s, 22 * s, 0, 0, TAU);
+  ctx.fill();
+}
+
+function drawForegroundWisps() {
+  // fast-moving translucent wisps in front
+  const t = game.time;
+  for (let i = 0; i < 5; i++) {
+    const par = 1.15;
+    const baseX = ((i * 360 + t * 60 * (game.windDir || 1)) % (WORLD_W + 400)) - 200;
+    const sx = baseX - game.cam.x * par + W / 2;
+    const sy = (i * 220 - game.cam.y * par + t * 3) % (H + 300) - 150 + H / 2 * 0;
+    const yy = ((i * 240 - game.cam.y * par) % (H + 400) + H + 400) % (H + 400) - 200;
+    drawCloudShape(sx, yy, 1.2, "rgba(255,255,255,0.08)");
+  }
+}
+
+function drawPlatforms() {
+  for (const pl of platforms) {
+    const s = worldToScreen(pl.x, pl.y);
+    if (s.x > W + 200 || s.x + pl.w < -200 || s.y > H + 100 || s.y < -100) continue;
+    // lightning telegraph glow
+    if (pl.lightning && pl.lt > 0 && pl.ltState === "charge") {
+      const flick = (Math.sin(game.time * 40) * 0.5 + 0.5) * pl.lt;
+      ctx.fillStyle = "rgba(200,150,255," + (0.3 * flick) + ")";
+      ctx.fillRect(s.x - 8, s.y - 200, pl.w + 16, 200);
+      // little crackle marks
+      ctx.strokeStyle = "rgba(220,180,255," + flick + ")";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let i = 0; i < 3; i++) {
+        const bx = s.x + pl.w * (0.25 + i * 0.25);
+        ctx.moveTo(bx, s.y);
+        let yy = s.y, xx = bx;
+        for (let k = 0; k < 4; k++) { yy -= 18; xx += rand(-8, 8); ctx.lineTo(xx, yy); }
+      }
+      ctx.stroke();
+    }
+    // the bolt
+    if (pl.ltState === "strike") {
+      ctx.strokeStyle = "#f0e6ff";
+      ctx.lineWidth = 4;
+      ctx.shadowColor = "#c9a3ff"; ctx.shadowBlur = 20;
+      ctx.beginPath();
+      let xx = s.x + pl.w / 2, yy = s.y;
+      ctx.moveTo(xx, yy - 240);
+      for (let k = 0; k < 10; k++) { yy = (s.y - 240) + (k + 1) * 24; xx += rand(-14, 14); ctx.lineTo(xx, yy); }
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+    }
+    drawCloudPlatform(s.x, s.y, pl.w, pl);
+  }
+}
+
+function drawCloudPlatform(x, y, w, pl) {
+  // sky island has a rocky underside
+  if (pl.island) {
+    ctx.fillStyle = "rgba(90,70,110,0.9)";
+    ctx.beginPath();
+    ctx.moveTo(x + 10, y + 18);
+    ctx.lineTo(x + w - 10, y + 18);
+    ctx.lineTo(x + w / 2 + 30, y + 60);
+    ctx.lineTo(x + w / 2, y + 80);
+    ctx.lineTo(x + w / 2 - 34, y + 56);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "rgba(70,52,86,0.9)";
+    ctx.beginPath();
+    ctx.moveTo(x + w / 2 - 10, y + 40);
+    ctx.lineTo(x + w / 2 + 14, y + 44);
+    ctx.lineTo(x + w / 2, y + 78);
+    ctx.closePath();
+    ctx.fill();
+    // grass top
+    ctx.fillStyle = "#8fe3a0";
+    ctx.beginPath();
+    ctx.ellipse(x + w / 2, y + 8, w / 2, 14, 0, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = "#6fc985";
+    ctx.fillRect(x, y + 6, w, 8);
+  }
+  // fluffy cloud body
+  const cw = w;
+  ctx.fillStyle = pl.checkpoint ? "rgba(210,255,235,0.96)" : "rgba(245,250,255,0.96)";
+  ctx.beginPath();
+  const n = Math.max(3, Math.floor(cw / 40));
+  for (let i = 0; i <= n; i++) {
+    const cx = x + (cw / n) * i;
+    const rr = 16 + (i % 2 === 0 ? 6 : 0);
+    ctx.ellipse(cx, y + 12, 24, rr, 0, 0, TAU);
+  }
+  ctx.fill();
+  // shadow underside
+  ctx.fillStyle = "rgba(150,160,200,0.35)";
+  ctx.beginPath();
+  ctx.ellipse(x + cw / 2, y + 22, cw / 2, 8, 0, 0, TAU);
+  ctx.fill();
+  // checkpoint flag
+  if (pl.checkpoint) {
+    ctx.strokeStyle = "#7fffc0"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(x + cw / 2, y + 4); ctx.lineTo(x + cw / 2, y - 26); ctx.stroke();
+    ctx.fillStyle = "#3fe8a0";
+    const fl = Math.sin(game.time * 4) * 3;
+    ctx.beginPath();
+    ctx.moveTo(x + cw / 2, y - 26);
+    ctx.lineTo(x + cw / 2 + 22 + fl, y - 20);
+    ctx.lineTo(x + cw / 2, y - 12);
+    ctx.closePath(); ctx.fill();
+  }
+}
+
+function drawShards() {
+  for (const s of shards) {
+    if (s.taken) continue;
+    const p = worldToScreen(s.x, s.y);
+    if (p.x < -40 || p.x > W + 40 || p.y < -40 || p.y > H + 40) continue;
+    const bob = Math.sin(s.t) * 6;
+    const sc = 1 + Math.sin(s.t * 1.3) * 0.12;
+    ctx.save();
+    ctx.translate(p.x, p.y + bob);
+    ctx.rotate(Math.sin(s.t * 0.5) * 0.3);
+    ctx.scale(sc, sc);
+    // glow
+    const rg = ctx.createRadialGradient(0, 0, 0, 0, 0, 22);
+    rg.addColorStop(0, "rgba(255,235,150,0.7)");
+    rg.addColorStop(1, "rgba(255,235,150,0)");
+    ctx.fillStyle = rg;
+    ctx.beginPath(); ctx.arc(0, 0, 22, 0, TAU); ctx.fill();
+    // 4-point star
+    ctx.fillStyle = "#fff3b0";
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const ang = (i / 8) * TAU - Math.PI / 2;
+      const r = i % 2 === 0 ? 12 : 4.5;
+      const px = Math.cos(ang) * r, py = Math.sin(ang) * r;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#ffd23f";
+    ctx.beginPath(); ctx.arc(0, 0, 3.5, 0, TAU); ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawHazards() {
+  for (const hz of hazards) {
+    const c = worldToScreen(hz.x, hz.y);
+    if (c.x < -120 || c.x > W + 120 || c.y < -120 || c.y > H + 120) continue;
+    ctx.save();
+    ctx.translate(c.x, c.y);
+    // swirling storm cloud
+    for (let a = 0; a < 4; a++) {
+      const ang = hz.angle + a * Math.PI / 2;
+      ctx.save();
+      ctx.rotate(ang);
+      const grd = ctx.createLinearGradient(0, 0, hz.armLen, 0);
+      grd.addColorStop(0, "rgba(120,100,150,0.9)");
+      grd.addColorStop(1, "rgba(80,70,110,0.2)");
+      ctx.fillStyle = grd;
+      ctx.beginPath();
+      ctx.moveTo(0, -10);
+      ctx.quadraticCurveTo(hz.armLen * 0.6, -22, hz.armLen, 0);
+      ctx.quadraticCurveTo(hz.armLen * 0.6, 22, 0, 10);
+      ctx.closePath(); ctx.fill();
+      // electric tip
+      ctx.fillStyle = "rgba(200,170,255,0.9)";
+      ctx.beginPath(); ctx.arc(hz.armLen, 0, 5, 0, TAU); ctx.fill();
+      ctx.restore();
+    }
+    // core
+    const pulse = Math.sin(game.time * 8) * 0.2 + 0.8;
+    ctx.fillStyle = "rgba(60,50,90," + pulse + ")";
+    ctx.beginPath(); ctx.arc(0, 0, hz.r + 3, 0, TAU); ctx.fill();
+    ctx.fillStyle = "rgba(180,150,255," + pulse + ")";
+    ctx.beginPath(); ctx.arc(0, 0, hz.r - 4, 0, TAU); ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawUpdrafts() {
+  for (const u of updrafts) {
+    const top = worldToScreen(u.x, u.yTop);
+    const bot = worldToScreen(u.x, u.yBottom);
+    if (top.x < -100 || top.x > W + 100) continue;
+    const grd = ctx.createLinearGradient(0, bot.y, 0, top.y);
+    grd.addColorStop(0, "rgba(180,230,255,0)");
+    grd.addColorStop(1, "rgba(180,230,255,0.22)");
+    ctx.fillStyle = grd;
+    ctx.fillRect(top.x - u.w / 2, top.y, u.w, bot.y - top.y);
+    // rising swirl lines
+    ctx.strokeStyle = "rgba(220,240,255,0.35)";
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 4; i++) {
+      const off = ((game.time * 130 + i * 90) % (bot.y - top.y));
+      const yy = bot.y - off;
+      const wob = Math.sin((yy + game.time * 200) * 0.03) * (u.w / 2.5);
+      ctx.beginPath();
+      ctx.moveTo(top.x + wob, yy);
+      ctx.lineTo(top.x + wob, yy - 22);
+      ctx.stroke();
+    }
+  }
+}
+
+function drawWindZones() {
+  for (const z of windZones) {
+    const g = gustFactor(z);
+    if (g < 0.15) continue;
+    const tl = worldToScreen(z.x, z.y);
+    if (tl.x > W + 200 || tl.x + z.w < -200) continue;
+    // drifting telegraph streaks within the zone
+    ctx.strokeStyle = "rgba(255,255,255," + (0.05 + g * 0.18) + ")";
+    ctx.lineWidth = 2;
+    const dir = z.dir;
+    for (let i = 0; i < 6; i++) {
+      const yy = tl.y + (z.h / 6) * (i + 0.5);
+      const phase = (game.time * (120 + g * 200) * dir + i * 80) % (z.w + 160);
+      const xx = dir > 0 ? tl.x - 80 + phase : tl.x + z.w + 80 - phase;
+      ctx.beginPath();
+      ctx.moveTo(xx, yy);
+      ctx.lineTo(xx + dir * (30 + g * 40), yy - 4);
+      ctx.stroke();
+    }
+  }
+}
+
+function drawStreaks() {
+  for (const s of streaks) {
+    const sx = s.x - game.cam.x + W / 2 + shakeX;
+    const sy = s.y - game.cam.y + H / 2 + shakeY;
+    const a = s.a * (s.life / s.max);
+    ctx.strokeStyle = "rgba(255,255,255," + a + ")";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(sx - Math.sign(s.speed) * s.len, sy);
+    ctx.stroke();
+  }
+}
+
+function drawParticles() {
+  for (const pt of particles) {
+    const p = worldToScreen(pt.x, pt.y);
+    if (p.x < -30 || p.x > W + 30 || p.y < -30 || p.y > H + 30) continue;
+    const a = clamp(pt.life / pt.max, 0, 1);
+    if (pt.type === "feather") {
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(pt.rot);
+      ctx.globalAlpha = a * 0.8;
+      ctx.fillStyle = pt.col;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, pt.r * 0.5, pt.r, 0, 0, TAU);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.restore();
+    } else if (pt.type === "spark") {
+      ctx.globalAlpha = a;
+      ctx.fillStyle = pt.col;
+      ctx.beginPath(); ctx.arc(p.x, p.y, pt.r, 0, TAU); ctx.fill();
+      ctx.globalAlpha = 1;
+    } else {
+      ctx.globalAlpha = a * 0.8;
+      ctx.fillStyle = pt.col;
+      ctx.beginPath(); ctx.arc(p.x, p.y, pt.r * (0.6 + a * 0.6), 0, TAU); ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+}
+
+function drawGoal() {
+  if (!goal) return;
+  const c = worldToScreen(goal.x, goal.y);
+  ctx.save();
+  ctx.translate(c.x, c.y);
+  // swirling storm-eye rings
+  for (let i = 4; i >= 1; i--) {
+    const r = i * 40 + Math.sin(goal.t * 2 + i) * 6;
+    ctx.strokeStyle = "rgba(180,150,255," + (0.12 + i * 0.03) + ")";
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, goal.t * (0.5 + i * 0.2), goal.t * (0.5 + i * 0.2) + Math.PI * 1.6);
+    ctx.stroke();
+  }
+  // calm bright eye center
+  const rg = ctx.createRadialGradient(0, 0, 0, 0, 0, 60);
+  rg.addColorStop(0, "rgba(255,250,220,0.95)");
+  rg.addColorStop(0.6, "rgba(255,235,160,0.5)");
+  rg.addColorStop(1, "rgba(255,220,120,0)");
+  ctx.fillStyle = rg;
+  ctx.beginPath(); ctx.arc(0, 0, 60, 0, TAU); ctx.fill();
+  // floating goal island base
+  ctx.restore();
+  // label
+  ctx.fillStyle = "rgba(255,255,255," + (0.6 + Math.sin(goal.t * 3) * 0.2) + ")";
+  ctx.font = "bold 16px sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("THE STORM'S EYE", c.x, c.y - 90);
+  ctx.font = "12px sans-serif";
+  ctx.fillText("reach together", c.x, c.y + 100);
+  ctx.textAlign = "left";
+  // progress ring if both close
+  if (game.reachedGoal > 0) {
+    ctx.strokeStyle = "#9fffcf"; ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, 70, -Math.PI / 2, -Math.PI / 2 + TAU * (game.reachedGoal / 0.4));
+    ctx.stroke();
+  }
+}
+
+// =========================================================================
+//  PLAYER SPRITE (layered vector, hand-drawn)
+// =========================================================================
+function drawPlayer(p) {
+  const s = worldToScreen(p.x, p.y);
+  if (s.x < -80 || s.x > W + 80 || s.y < -120 || s.y > H + 120) return;
+
+  // respawn arrow indicator if dead handled elsewhere; skip if dead
+  if (!p.alive) return;
+
+  const pal = p.palette;
+  const cx = s.x + p.w / 2;
+  const cy = s.y + p.h / 2;
+  const flip = p.facing;
+
+  // invulnerability blink
+  if (p.invuln > 0 && Math.floor(p.invuln * 12) % 2 === 0) {
+    // skip drawing some frames
+    ctx.globalAlpha = 0.4;
+  }
+
+  // --- scarf trail (behind body) ---
+  drawScarf(p, pal);
+
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.scale(flip, 1);
+
+  // body angle for glide/fall poses
+  let bodyAngle = 0;
+  if (p.state === "glide") bodyAngle = -0.35 - clamp(p.vx * flip, -120, 120) / 600;
+  else if (p.state === "fall") bodyAngle = 0.15;
+  else if (p.blownT > 0) bodyAngle = 0.4 * (game.windDir * flip);
+  ctx.rotate(bodyAngle);
+
+  const t = game.animT = p.animT;
+  let legPhase = 0, armRaise = 0, bob = 0;
+  if (p.state === "run") {
+    legPhase = Math.sin(p.runFrame / 6 * TAU);
+    bob = Math.abs(Math.sin(p.runFrame / 6 * Math.PI)) * 2;
+  } else if (p.state === "idle") {
+    bob = Math.sin(t * 3) * 1.5;
+  }
+
+  ctx.translate(0, bob);
+
+  // --- GLIDER (umbrella/glider) above when gliding ---
+  if (p.glideOpen > 0.02) {
+    drawGlider(p, pal, p.glideOpen);
+  } else {
+    // holstered glider (closed) held in hand
+    ctx.strokeStyle = pal.gliderEdge;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(8, -2);
+    ctx.lineTo(16, -14);
+    ctx.stroke();
+  }
+
+  // --- CAPE (flutters) behind ---
+  drawCape(p, pal, t, flip);
+
+  // --- LEGS ---
+  ctx.fillStyle = pal.bodyDark;
+  if (p.state === "glide") {
+    // legs tucked / angled back
+    leg(-3, 8, 10, 8 + 6);
+    leg(2, 8, 12, 6 + 10);
+  } else if (p.state === "jump") {
+    leg(-3, 8, 11, 14);
+    leg(3, 8, 9, 16);
+  } else if (p.state === "fall") {
+    leg(-4, 8, 9, 16);
+    leg(4, 8, 11, 14);
+  } else if (p.state === "run") {
+    leg(0, 8, 4 + legPhase * 8, 16 - Math.abs(legPhase) * 4);
+    leg(0, 8, 4 - legPhase * 8, 16 - Math.abs(legPhase) * 4);
+  } else {
+    leg(-3, 8, -3, 17);
+    leg(3, 8, 3, 17);
+  }
+
+  // --- TORSO ---
+  ctx.fillStyle = pal.body;
+  roundRect(-9, -8, 18, 18, 6);
+  ctx.fill();
+  // torso shading
+  ctx.fillStyle = pal.bodyDark;
+  roundRect(2, -8, 7, 18, 5);
+  ctx.fill();
+  // belt
+  ctx.fillStyle = pal.scarfDark;
+  ctx.fillRect(-9, 6, 18, 3);
+
+  // --- ARMS (holding glider) ---
+  ctx.strokeStyle = pal.body;
+  ctx.lineWidth = 5;
+  ctx.lineCap = "round";
+  if (p.state === "glide") {
+    // arms up holding glider
+    armLine(-2, -6, 2, -20);
+    armLine(4, -6, 8, -20);
+  } else if (p.state === "run") {
+    armLine(-2, -4, -6 - legPhase * 6, 4);
+    armLine(4, -4, 8 + legPhase * 6, 4);
+  } else if (p.state === "jump" || p.state === "fall") {
+    armLine(-2, -4, -8, -2);
+    armLine(4, -4, 10, -2);
+  } else {
+    armLine(-2, -4, -7, 6);
+    armLine(4, -4, 9, 6);
+  }
+
+  // --- HEAD ---
+  ctx.translate(2, -16);
+  // head bob/tilt for glide
+  if (p.state === "glide") ctx.rotate(0.15);
+  // neck scarf wrap
+  ctx.fillStyle = pal.scarf;
+  roundRect(-7, 6, 14, 6, 3); ctx.fill();
+  // face
+  ctx.fillStyle = pal.skin;
+  roundRect(-7, -8, 14, 15, 6); ctx.fill();
+  // aviator cap
+  ctx.fillStyle = pal.bodyDark;
+  ctx.beginPath();
+  ctx.arc(0, -3, 8, Math.PI, TAU);
+  ctx.fill();
+  ctx.fillRect(-8, -3, 16, 3);
+  // ear flap
+  ctx.beginPath();
+  ctx.arc(-7, 0, 3.5, 0, TAU); ctx.fill();
+  // goggles
+  ctx.strokeStyle = pal.bodyDark; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(-8, -1); ctx.lineTo(8, -1); ctx.stroke();
+  ctx.fillStyle = pal.goggle;
+  ctx.beginPath(); ctx.arc(2, -1, 3.4, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(-4, -1, 3.4, 0, TAU); ctx.fill();
+  ctx.strokeStyle = pal.bodyDark; ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.arc(2, -1, 3.4, 0, TAU); ctx.stroke();
+  ctx.beginPath(); ctx.arc(-4, -1, 3.4, 0, TAU); ctx.stroke();
+  // goggle shine
+  ctx.fillStyle = "rgba(255,255,255,0.7)";
+  ctx.beginPath(); ctx.arc(3, -2, 1, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(-3, -2, 1, 0, TAU); ctx.fill();
+  // mouth
+  ctx.strokeStyle = "#a8694a"; ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  if (p.state === "glide" || p.state === "jump") ctx.arc(1, 4, 2.2, 0, Math.PI); // open smile
+  else { ctx.moveTo(-1, 4.5); ctx.lineTo(3, 4.5); }
+  ctx.stroke();
+
+  ctx.restore();
+  ctx.globalAlpha = 1;
+
+  function leg(x0, y0, x1, y1) {
+    ctx.lineWidth = 5; ctx.strokeStyle = pal.bodyDark; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+    // boot
+    ctx.fillStyle = "#5a3d2a";
+    ctx.beginPath(); ctx.ellipse(x1, y1, 3.5, 2.5, 0, 0, TAU); ctx.fill();
+  }
+  function armLine(x0, y0, x1, y1) {
+    ctx.lineWidth = 5; ctx.strokeStyle = pal.body; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+    // glove
+    ctx.fillStyle = pal.bodyDark;
+    ctx.beginPath(); ctx.arc(x1, y1, 2.6, 0, TAU); ctx.fill();
+  }
+}
+
+function drawGlider(p, pal, open) {
+  // glider canopy above the player, opening animation via scaleY
+  ctx.save();
+  ctx.translate(0, -24);
+  ctx.scale(1, open);
+  // ribs
+  const span = 30;
+  ctx.fillStyle = pal.glider;
+  ctx.beginPath();
+  ctx.moveTo(-span, 0);
+  ctx.quadraticCurveTo(-span * 0.5, -22, 0, -26);
+  ctx.quadraticCurveTo(span * 0.5, -22, span, 0);
+  // scalloped bottom edge
+  ctx.quadraticCurveTo(span * 0.7, 4, span * 0.5, 0);
+  ctx.quadraticCurveTo(span * 0.3, 6, span * 0.16, 0);
+  ctx.quadraticCurveTo(0, 6, -span * 0.16, 0);
+  ctx.quadraticCurveTo(-span * 0.3, 6, -span * 0.5, 0);
+  ctx.quadraticCurveTo(-span * 0.7, 4, -span, 0);
+  ctx.closePath();
+  ctx.fill();
+  // panel lines + edge
+  ctx.strokeStyle = pal.gliderEdge; ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(0, -26); ctx.lineTo(0, 0);
+  ctx.moveTo(-span * 0.5, -11); ctx.lineTo(-span * 0.5, 0);
+  ctx.moveTo(span * 0.5, -11); ctx.lineTo(span * 0.5, 0);
+  ctx.stroke();
+  // strings to hands
+  ctx.strokeStyle = "rgba(80,60,40,0.8)"; ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(-span * 0.6, 0); ctx.lineTo(0, 22);
+  ctx.moveTo(span * 0.6, 0); ctx.lineTo(0, 22);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawCape(p, pal, t, flip) {
+  // flutters behind based on motion + wind
+  const flutter = Math.sin(t * 10) * 4;
+  const windPull = -(p.vx * flip) * 0.04 - 6 - game.windStrength * 6;
+  ctx.fillStyle = pal.cape;
+  ctx.beginPath();
+  ctx.moveTo(-4, -6);
+  ctx.lineTo(-2, -6);
+  ctx.quadraticCurveTo(windPull - 6, -2 + flutter, windPull - 14, 10 + flutter);
+  ctx.quadraticCurveTo(windPull - 8, 8, -2, 10);
+  ctx.lineTo(-4, 4);
+  ctx.closePath();
+  ctx.fill();
+  // cape highlight
+  ctx.fillStyle = "rgba(255,255,255,0.15)";
+  ctx.beginPath();
+  ctx.moveTo(-3, -4);
+  ctx.quadraticCurveTo(windPull - 6, 0 + flutter, windPull - 12, 8 + flutter);
+  ctx.lineTo(windPull - 7, 6);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawScarf(p, pal) {
+  if (p.scarf.length < 2) return;
+  ctx.strokeStyle = pal.scarf;
+  ctx.lineWidth = 6;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  for (let i = 0; i < p.scarf.length; i++) {
+    const seg = p.scarf[i];
+    const s = worldToScreen(seg.x, seg.y);
+    if (i === 0) ctx.moveTo(s.x, s.y);
+    else ctx.lineTo(s.x, s.y);
+  }
+  ctx.stroke();
+  // darker core
+  ctx.strokeStyle = pal.scarfDark;
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  for (let i = 0; i < p.scarf.length; i++) {
+    const seg = p.scarf[i];
+    const s = worldToScreen(seg.x, seg.y);
+    if (i === 0) ctx.moveTo(s.x, s.y);
+    else ctx.lineTo(s.x, s.y);
+  }
+  ctx.stroke();
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+// =========================================================================
+//  HUD
+// =========================================================================
+function drawHUD() {
+  // panel
+  ctx.fillStyle = "rgba(15,18,38,0.5)";
+  roundRect(12, 12, 230, 78, 12); ctx.fill();
+
+  // star-shards
+  ctx.save();
+  ctx.translate(34, 36);
+  drawMiniStar(0, 0, 9, "#fff3b0");
+  ctx.restore();
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 20px sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("× " + (game.score / 100), 48, 42);
+
+  // lives (hearts)
+  for (let i = 0; i < 5; i++) {
+    const filled = i < game.lives;
+    drawHeart(28 + i * 24, 64, 8, filled);
+  }
+
+  // altitude
+  ctx.fillStyle = "#cfe2ff";
+  ctx.font = "bold 16px sans-serif";
+  ctx.textAlign = "right";
+  ctx.fillText("ALT " + game.bestHeight + "m", W - 16, 30);
+  ctx.fillStyle = "rgba(207,226,255,0.5)";
+  ctx.font = "11px sans-serif";
+  ctx.fillText("/ " + Math.floor((bottomY - topY) / 6) + "m", W - 16, 46);
+
+  // wind direction indicator
+  drawWindIndicator(W - 70, 78);
+
+  ctx.textAlign = "left";
+}
+
+function drawMiniStar(x, y, r, col) {
+  ctx.fillStyle = col;
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const ang = (i / 8) * TAU - Math.PI / 2;
+    const rr = i % 2 === 0 ? r : r * 0.4;
+    const px = x + Math.cos(ang) * rr, py = y + Math.sin(ang) * rr;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath(); ctx.fill();
+}
+
+function drawHeart(x, y, s, filled) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.fillStyle = filled ? "#ff5a6e" : "rgba(255,255,255,0.18)";
+  ctx.beginPath();
+  ctx.moveTo(0, s * 0.5);
+  ctx.bezierCurveTo(-s, -s * 0.4, -s * 0.5, -s, 0, -s * 0.3);
+  ctx.bezierCurveTo(s * 0.5, -s, s, -s * 0.4, 0, s * 0.5);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawWindIndicator(x, y) {
+  ctx.fillStyle = "rgba(15,18,38,0.5)";
+  roundRect(x - 50, y - 16, 116, 36, 10); ctx.fill();
+  ctx.fillStyle = "rgba(207,226,255,0.7)";
+  ctx.font = "10px sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("WIND", x - 44, y - 2);
+  // arrow
+  const dir = game.windDir;
+  const strength = game.windStrength;
+  ctx.save();
+  ctx.translate(x + 24, y + 2);
+  ctx.strokeStyle = strength > 0.5 ? "#ffd23f" : "#9fc4ff";
+  ctx.fillStyle = ctx.strokeStyle;
+  ctx.lineWidth = 3 + strength * 3;
+  const len = 16 + strength * 16;
+  ctx.beginPath();
+  ctx.moveTo(-len / 2 * dir, 0);
+  ctx.lineTo(len / 2 * dir, 0);
+  ctx.stroke();
+  // arrowhead
+  ctx.beginPath();
+  ctx.moveTo(len / 2 * dir, 0);
+  ctx.lineTo(len / 2 * dir - 7 * dir, -5);
+  ctx.lineTo(len / 2 * dir - 7 * dir, 5);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+  ctx.textAlign = "left";
+}
+
+// =========================================================================
+//  SCREENS
+// =========================================================================
+function drawStart() {
+  // dim
+  ctx.fillStyle = "rgba(10,14,32,0.35)";
+  ctx.fillRect(0, 0, W, H);
+
+  // demo gliders floating
+  const t = game.time;
+  drawTitleAviator(W * 0.5 - 150, H * 0.32 + Math.sin(t * 1.5) * 14, palettes[0], 1, t);
+  drawTitleAviator(W * 0.5 + 150, H * 0.30 + Math.sin(t * 1.5 + 1) * 14, palettes[1], -1, t + 0.5);
+
+  ctx.textAlign = "center";
+  // title
+  ctx.save();
+  ctx.font = "bold 64px Trebuchet MS, sans-serif";
+  ctx.fillStyle = "rgba(0,0,0,0.3)";
+  ctx.fillText("STORM CHASERS", W / 2 + 3, H * 0.30 + 3);
+  const grd = ctx.createLinearGradient(0, H * 0.22, 0, H * 0.34);
+  grd.addColorStop(0, "#fff3c0");
+  grd.addColorStop(0.5, "#ffd23f");
+  grd.addColorStop(1, "#ff8c42");
+  ctx.fillStyle = grd;
+  ctx.fillText("STORM CHASERS", W / 2, H * 0.30);
+  ctx.restore();
+
+  ctx.fillStyle = "rgba(220,235,255,0.85)";
+  ctx.font = "18px sans-serif";
+  ctx.fillText("A 2-player co-op climb to the storm's eye", W / 2, H * 0.30 + 40);
+
+  // objective
+  ctx.font = "15px sans-serif";
+  ctx.fillStyle = "rgba(200,220,255,0.75)";
+  ctx.fillText("Jump, open your glider, and RIDE the wind & updrafts ever higher.", W / 2, H * 0.56);
+  ctx.fillText("Collect star-shards. Reach the Storm's Eye TOGETHER to win. Dodge the lightning!", W / 2, H * 0.56 + 24);
+
+  // controls panels
+  drawControlPanel(W / 2 - 250, H * 0.66, "PLAYER 1  (yellow)", [
+    ["A / D", "move"], ["W", "jump"], ["S or E (hold)", "open glider"],
+  ], palettes[0]);
+  drawControlPanel(W / 2 + 30, H * 0.66, "PLAYER 2  (blue)", [
+    ["← / →", "move"], ["↑", "jump"], ["↓ or Shift (hold)", "open glider"],
+  ], palettes[1]);
+
+  // prompt
+  const blink = Math.sin(t * 4) * 0.5 + 0.5;
+  ctx.fillStyle = "rgba(255,255,255," + (0.4 + blink * 0.6) + ")";
+  ctx.font = "bold 24px sans-serif";
+  ctx.fillText("PRESS ENTER", W / 2, H * 0.93);
+
+  ctx.textAlign = "left";
+}
+
+function drawControlPanel(x, y, title, rows, pal) {
+  ctx.fillStyle = "rgba(15,18,38,0.55)";
+  roundRect(x, y, 220, 110, 12); ctx.fill();
+  ctx.strokeStyle = pal.body; ctx.lineWidth = 2;
+  roundRect(x, y, 220, 110, 12); ctx.stroke();
+  ctx.textAlign = "left";
+  ctx.fillStyle = pal.body;
+  ctx.font = "bold 14px sans-serif";
+  ctx.fillText(title, x + 14, y + 24);
+  ctx.font = "13px sans-serif";
+  rows.forEach((r, i) => {
+    ctx.fillStyle = "#fff";
+    ctx.fillText(r[0], x + 14, y + 48 + i * 21);
+    ctx.fillStyle = "rgba(200,220,255,0.7)";
+    ctx.textAlign = "right";
+    ctx.fillText(r[1], x + 206, y + 48 + i * 21);
+    ctx.textAlign = "left";
+  });
+}
+
+function drawTitleAviator(x, y, pal, flip, t) {
+  // a posed gliding aviator for the title
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(flip * 1.6, 1.6);
+  ctx.rotate(-0.3);
+  // glider
+  ctx.fillStyle = pal.glider;
+  ctx.beginPath();
+  ctx.moveTo(-30, -24);
+  ctx.quadraticCurveTo(0, -50, 30, -24);
+  ctx.quadraticCurveTo(0, -16, -30, -24);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = pal.gliderEdge; ctx.lineWidth = 2; ctx.stroke();
+  ctx.strokeStyle = "rgba(80,60,40,0.7)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(-16, -22); ctx.lineTo(-2, -4); ctx.moveTo(16, -22); ctx.lineTo(4, -4); ctx.stroke();
+  // scarf
+  ctx.strokeStyle = pal.scarf; ctx.lineWidth = 5; ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(-2, -2);
+  ctx.quadraticCurveTo(-20 + Math.sin(t * 4) * 4, 0, -32, 6 + Math.sin(t * 5) * 4);
+  ctx.stroke();
+  // body
+  ctx.fillStyle = pal.body;
+  roundRect(-8, -6, 16, 16, 5); ctx.fill();
+  // head
+  ctx.fillStyle = pal.skin;
+  roundRect(-7, -18, 14, 14, 6); ctx.fill();
+  ctx.fillStyle = pal.bodyDark;
+  ctx.beginPath(); ctx.arc(0, -13, 7, Math.PI, TAU); ctx.fill();
+  ctx.fillStyle = pal.goggle;
+  ctx.beginPath(); ctx.arc(2, -11, 3, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(-4, -11, 3, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+
+function drawWin() {
+  ctx.fillStyle = "rgba(20,16,44,0.6)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  const grd = ctx.createLinearGradient(0, H * 0.25, 0, H * 0.4);
+  grd.addColorStop(0, "#fff3c0"); grd.addColorStop(1, "#ffd23f");
+  ctx.fillStyle = grd;
+  ctx.font = "bold 60px Trebuchet MS, sans-serif";
+  ctx.fillText("YOU REACHED THE EYE!", W / 2, H * 0.36);
+  ctx.fillStyle = "#fff";
+  ctx.font = "22px sans-serif";
+  ctx.fillText("Star-shards: " + (game.score / 100) + " / " + shards.length, W / 2, H * 0.48);
+  ctx.fillText("Altitude: " + game.bestHeight + "m  •  Lives left: " + game.lives, W / 2, H * 0.48 + 32);
+  const blink = Math.sin(game.time * 4) * 0.5 + 0.5;
+  ctx.fillStyle = "rgba(255,255,255," + (0.4 + blink * 0.6) + ")";
+  ctx.font = "bold 22px sans-serif";
+  ctx.fillText("PRESS R TO FLY AGAIN", W / 2, H * 0.62);
+  ctx.textAlign = "left";
+  // celebratory sparkles
+  if (Math.random() < 0.5) sparkle(rand(0, WORLD_W) , game.cam.y + rand(-H/2, H/2) - game.cam.y + game.cam.y, "#ffe680");
+}
+
+function drawOver() {
+  ctx.fillStyle = "rgba(20,10,20,0.65)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ff7a8a";
+  ctx.font = "bold 60px Trebuchet MS, sans-serif";
+  ctx.fillText("THE STORM WON", W / 2, H * 0.38);
+  ctx.fillStyle = "#fff";
+  ctx.font = "20px sans-serif";
+  ctx.fillText("You climbed to " + game.bestHeight + "m and gathered " + (game.score / 100) + " shards.", W / 2, H * 0.5);
+  const blink = Math.sin(game.time * 4) * 0.5 + 0.5;
+  ctx.fillStyle = "rgba(255,255,255," + (0.4 + blink * 0.6) + ")";
+  ctx.font = "bold 22px sans-serif";
+  ctx.fillText("PRESS R TO TRY AGAIN", W / 2, H * 0.62);
+  ctx.textAlign = "left";
+}
+
+function drawPaused() {
+  ctx.fillStyle = "rgba(10,14,32,0.55)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 40px sans-serif";
+  ctx.fillText("PAUSED", W / 2, H / 2);
+  ctx.font = "16px sans-serif";
+  ctx.fillStyle = "rgba(220,235,255,0.7)";
+  ctx.fillText("click the window to resume", W / 2, H / 2 + 34);
+  ctx.textAlign = "left";
+}
+
+// =========================================================================
+//  MAIN LOOP
+// =========================================================================
+let last = performance.now();
+function frame(now) {
+  let dt = (now - last) / 1000;
+  last = now;
+  if (dt > 0.05) dt = 0.05; // clamp big jumps (tab switch)
+  if (dt < 0) dt = 0;
+
+  Audio.updateMusic(dt);
+  update(dt);
+  render();
+  clearJust();
+
+  requestAnimationFrame(frame);
+}
+
+buildLevel();
+requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>

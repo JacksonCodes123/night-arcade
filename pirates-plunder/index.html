@@ -1,0 +1,1261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Pirate's Plunder</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#0a1626;overflow:hidden;
+    font-family:'Trebuchet MS','Segoe UI',sans-serif;color:#ffe9b8;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;}
+  canvas{display:block;image-rendering:pixelated;background:#6fd3d8;
+    box-shadow:0 0 60px rgba(0,0,0,.6);}
+  #hint{position:fixed;bottom:6px;left:0;right:0;text-align:center;
+    font-size:12px;color:rgba(255,233,184,.45);letter-spacing:1px;pointer-events:none;}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="540"></canvas></div>
+<div id="hint">M: mute &nbsp;•&nbsp; P: pause &nbsp;•&nbsp; R: restart</div>
+<script>
+"use strict";
+(function(){
+//=========================================================================
+// PIRATE'S PLUNDER — 2-player co-op cannon-launch treasure run
+//=========================================================================
+const VW = 960, VH = 540;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+//---------------------------- Resize ------------------------------------
+function resize(){
+  const ww = window.innerWidth, wh = window.innerHeight;
+  const scale = Math.min(ww/VW, wh/VH);
+  canvas.style.width = Math.floor(VW*scale)+'px';
+  canvas.style.height = Math.floor(VH*scale)+'px';
+}
+window.addEventListener('resize', resize);
+resize();
+
+//---------------------------- Audio -------------------------------------
+const Audio = (function(){
+  let actx = null, master = null, muted = false, shantyTimer = 0, shantyOn=false;
+  function ensure(){
+    if(actx) return;
+    try{
+      actx = new (window.AudioContext||window.webkitAudioContext)();
+      master = actx.createGain();
+      master.gain.value = 0.5;
+      master.connect(actx.destination);
+    }catch(e){ actx=null; }
+  }
+  function resume(){ ensure(); if(actx && actx.state==='suspended') actx.resume(); }
+  function tone(freq, dur, type, vol, slideTo, when){
+    if(!actx||muted) return;
+    when = when||0;
+    const t = actx.currentTime + when;
+    const o = actx.createOscillator();
+    const g = actx.createGain();
+    o.type = type||'square';
+    o.frequency.setValueAtTime(freq, t);
+    if(slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(1,slideTo), t+dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol||0.2, t+0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t+dur);
+    o.connect(g); g.connect(master);
+    o.start(t); o.stop(t+dur+0.02);
+  }
+  function noise(dur, vol, filterFreq, when){
+    if(!actx||muted) return;
+    when = when||0;
+    const t = actx.currentTime + when;
+    const n = Math.floor(actx.sampleRate*dur);
+    const buf = actx.createBuffer(1, n, actx.sampleRate);
+    const d = buf.getChannelData(0);
+    for(let i=0;i<n;i++) d[i] = (Math.random()*2-1)*(1-i/n);
+    const src = actx.createBufferSource(); src.buffer = buf;
+    const f = actx.createBiquadFilter(); f.type='lowpass'; f.frequency.value = filterFreq||1200;
+    const g = actx.createGain(); g.gain.value = vol||0.3;
+    src.connect(f); f.connect(g); g.connect(master);
+    src.start(t); src.stop(t+dur);
+  }
+  const sfx = {
+    jump(){ tone(330,0.16,'square',0.16,560); },
+    coin(){ tone(880,0.07,'square',0.18,1200); tone(1320,0.09,'square',0.14,1600,0.05); },
+    chest(){ tone(523,0.12,'triangle',0.2,784); tone(784,0.14,'triangle',0.18,1046,0.1); tone(1046,0.2,'triangle',0.16,1318,0.2); },
+    cannon(){ noise(0.4,0.5,700); tone(70,0.35,'sawtooth',0.3,30); },
+    whoosh(){ noise(0.5,0.22,2400); tone(220,0.4,'sine',0.12,880); },
+    splash(){ noise(0.35,0.32,3000); tone(180,0.2,'sine',0.1,90); },
+    hit(){ tone(160,0.18,'sawtooth',0.25,60); noise(0.12,0.2,500); },
+    enemy(){ tone(440,0.1,'square',0.2,140); noise(0.15,0.18,800); },
+    win(){ [523,659,784,1046,1318].forEach((f,i)=>tone(f,0.3,'triangle',0.22,null,i*0.13)); },
+    over(){ [440,392,330,262].forEach((f,i)=>tone(f,0.3,'sawtooth',0.2,null,i*0.16)); },
+    aim(){ tone(660,0.04,'square',0.06); },
+  };
+  // jaunty sea shanty loop (procedural)
+  const melody = [
+    [392,1],[392,1],[392,1],[523,2],[392,1],[523,2],[659,2],
+    [587,1],[523,1],[440,2],[523,1],[392,2],[330,2],
+    [392,1],[392,1],[523,1],[659,2],[587,1],[523,1],[440,3],
+  ];
+  let mi=0, beat=0.26;
+  function shantyTick(dt){
+    if(!actx||muted||!shantyOn) return;
+    shantyTimer -= dt;
+    if(shantyTimer<=0){
+      const note = melody[mi%melody.length];
+      const f = note[0], len = note[1]*beat;
+      // lead
+      tone(f, len*0.9, 'triangle', 0.10);
+      // harmony fifth lower octave
+      tone(f/2, len*0.9, 'square', 0.045);
+      // bass pulse on downbeats
+      if(mi%2===0) tone(f/4, beat*0.6,'sine',0.10,f/4*0.8);
+      shantyTimer = len;
+      mi++;
+    }
+  }
+  return {
+    resume, sfx,
+    startShanty(){ shantyOn=true; shantyTimer=0; },
+    stopShanty(){ shantyOn=false; },
+    tick:shantyTick,
+    toggleMute(){ muted=!muted; if(muted&&master) master.gain.value=0; else if(master) master.gain.value=0.5; return muted; },
+    isMuted(){ return muted; }
+  };
+})();
+
+//---------------------------- Input -------------------------------------
+const keys = {};
+const pressed = {};
+window.addEventListener('keydown', e=>{
+  const k = e.key;
+  if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(k)) e.preventDefault();
+  if(!keys[k]) pressed[k]=true;
+  keys[k]=true;
+  Audio.resume();
+  handleMeta(k);
+});
+window.addEventListener('keyup', e=>{ keys[e.key]=false; });
+window.addEventListener('blur', ()=>{ for(const k in keys) keys[k]=false; if(state==='play') paused=true; });
+
+function consume(k){ if(pressed[k]){ pressed[k]=false; return true; } return false; }
+function clearPressed(){ for(const k in pressed) pressed[k]=false; }
+
+//---------------------------- Game State --------------------------------
+let state = 'title'; // title, play, win, over
+let paused = false;
+
+function handleMeta(k){
+  const lk = k.toLowerCase();
+  if(lk==='m'){ const m=Audio.toggleMute(); }
+  if(lk==='p' && state==='play'){ paused=!paused; }
+  if(lk==='r'){ if(state==='play'||state==='win'||state==='over'){ resetGame(); } }
+  if(k==='Enter' || k===' '){
+    if(state==='title'){ startGame(); }
+    else if(state==='win'||state==='over'){ resetGame(); }
+  }
+}
+
+//---------------------------- Math utils --------------------------------
+const clamp=(v,a,b)=>v<a?a:(v>b?b:v);
+const lerp=(a,b,t)=>a+(b-a)*t;
+const rnd=(a,b)=>a+Math.random()*(b-a);
+
+//---------------------------- Particles ---------------------------------
+const particles = [];
+function spawnParticle(x,y,vx,vy,life,size,color,grav,fade){
+  particles.push({x,y,vx,vy,life,max:life,size,color,grav:grav||0,fade:fade!==false});
+}
+function burstSmoke(x,y,n){
+  for(let i=0;i<n;i++){
+    const a=rnd(0,Math.PI*2), s=rnd(10,70);
+    spawnParticle(x,y,Math.cos(a)*s,Math.sin(a)*s-30,rnd(0.5,1.2),rnd(6,16),'#d8d2c4',-20);
+  }
+}
+function burstSpark(x,y,n,col){
+  for(let i=0;i<n;i++){
+    const a=rnd(-Math.PI,0), s=rnd(80,260);
+    spawnParticle(x,y,Math.cos(a)*s,Math.sin(a)*s,rnd(0.2,0.5),rnd(2,5),col||'#ffcf4d',400);
+  }
+}
+function burstSplash(x,y,n){
+  for(let i=0;i<n;i++){
+    const a=rnd(-Math.PI*0.85,-Math.PI*0.15), s=rnd(60,220);
+    spawnParticle(x,y,Math.cos(a)*s,Math.sin(a)*s,rnd(0.4,0.9),rnd(3,7),'#cdfcff',500);
+  }
+}
+function burstGold(x,y,n){
+  for(let i=0;i<n;i++){
+    const a=rnd(0,Math.PI*2), s=rnd(20,120);
+    spawnParticle(x,y,Math.cos(a)*s,Math.sin(a)*s,rnd(0.3,0.7),rnd(2,5),'#ffe066',200);
+  }
+}
+function burstDebris(x,y,n){
+  for(let i=0;i<n;i++){
+    const a=rnd(-Math.PI,0), s=rnd(40,180);
+    spawnParticle(x,y,Math.cos(a)*s,Math.sin(a)*s,rnd(0.5,1.0),rnd(3,7),'#8a5a2b',600);
+  }
+}
+function updateParticles(dt){
+  for(let i=particles.length-1;i>=0;i--){
+    const p=particles[i];
+    p.life-=dt;
+    if(p.life<=0){ particles.splice(i,1); continue; }
+    p.vy+=p.grav*dt;
+    p.x+=p.vx*dt; p.y+=p.vy*dt;
+  }
+}
+function drawParticles(){
+  for(const p of particles){
+    const a = p.fade ? clamp(p.life/p.max,0,1) : 1;
+    ctx.globalAlpha=a;
+    ctx.fillStyle=p.color;
+    const s=p.size*(p.fade?(0.4+0.6*a):1);
+    ctx.fillRect(Math.round(p.x-s/2),Math.round(p.y-s/2),Math.round(s),Math.round(s));
+  }
+  ctx.globalAlpha=1;
+}
+
+//---------------------------- Camera + shake ----------------------------
+const cam = {x:0,y:0,shake:0};
+function addShake(s){ cam.shake=Math.min(cam.shake+s,24); }
+
+//---------------------------- Level data --------------------------------
+// Platforms: weathered ship decks, docks, rocky isles
+let platforms = [], cannons = [], coins = [], crabs = [], targets = [],
+    chest = null, checkpoints = [], clouds = [], bgShips = [], cballs = [];
+let tide = 0, tideTarget = 0, tideRate = 0, levelW = 0;
+let gold = 0, lives = 0;
+
+function P(x,y,w,h,type){ return {x,y,w,h,type:type||'wood'}; }
+
+function buildLevel(){
+  platforms=[]; cannons=[]; coins=[]; crabs=[]; targets=[]; checkpoints=[]; cballs=[];
+  particles.length=0;
+  levelW = 5200;
+
+  // Starting dock
+  platforms.push(P(0,440,360,100,'sand'));
+  platforms.push(P(120,360,80,18,'wood'));
+  // crates
+  platforms.push(P(60,400,46,40,'crate'));
+
+  // Coins on the dock
+  for(let i=0;i<4;i++) coins.push(coin(80+i*55,330));
+
+  // First cannon — launch across a big sea gap
+  cannons.push(makeCannon(310,400,-0.95,640));
+
+  // landing island 1 (rocky isle)
+  platforms.push(P(820,460,300,80,'rock'));
+  platforms.push(P(900,390,60,16,'wood'));
+  for(let i=0;i<3;i++) coins.push(coin(840+i*60,420));
+  crabs.push(makeCrab(960,440,940,1090));
+  checkpoints.push({x:880,y:420,reached:false});
+
+  // small ship deck with a crab
+  platforms.push(P(1180,420,220,30,'wood'));
+  platforms.push(P(1240,350,70,16,'wood'));
+  coins.push(coin(1300,320)); coins.push(coin(1210,390));
+  crabs.push(makeCrab(1300,400,1190,1380));
+
+  // cannon over a cannonball-target gauntlet
+  cannons.push(makeCannon(1360,390,-0.85,560));
+
+  // floating barrels / stepping platforms
+  platforms.push(P(1640,470,90,24,'crate'));
+  platforms.push(P(1800,430,90,24,'crate'));
+  platforms.push(P(1960,390,120,28,'wood'));
+  coins.push(coin(1685,440)); coins.push(coin(1845,400)); coins.push(coin(2020,360));
+  checkpoints.push({x:1980,y:360,reached:false});
+
+  // target shooting cannon: fire cannonballs to break targets blocking the path
+  cannons.push(makeCannon(2010,360,-0.55,460,'ball'));
+  targets.push(makeTarget(2280,300));
+  targets.push(makeTarget(2280,360));
+  targets.push(makeTarget(2280,420));
+
+  // big galleon deck
+  platforms.push(P(2380,440,420,100,'wood'));
+  platforms.push(P(2420,360,90,16,'wood'));
+  platforms.push(P(2620,320,90,16,'wood'));
+  platforms.push(P(2540,250,80,16,'wood'));
+  for(let i=0;i<5;i++) coins.push(coin(2400+i*70,300));
+  crabs.push(makeCrab(2480,420,2390,2620));
+  crabs.push(makeCrab(2720,420,2640,2780));
+
+  // launch from the mast top
+  cannons.push(makeCannon(2560,230,-1.05,720));
+
+  // rocky isles archipelago
+  platforms.push(P(3320,470,160,70,'rock'));
+  platforms.push(P(3560,420,140,80,'rock'));
+  platforms.push(P(3780,470,160,70,'rock'));
+  coins.push(coin(3380,430)); coins.push(coin(3610,380)); coins.push(coin(3840,430));
+  crabs.push(makeCrab(3600,400,3560,3690));
+  checkpoints.push({x:3600,y:400,reached:false});
+
+  // shooting + leaping section
+  cannons.push(makeCannon(3820,450,-0.9,540,'ball'));
+  targets.push(makeTarget(4060,400));
+  targets.push(makeTarget(4060,460));
+
+  platforms.push(P(4000,490,140,50,'wood'));
+  // final launch cannon to treasure isle
+  cannons.push(makeCannon(4060,470,-0.95,620));
+
+  // Treasure isle (the goal)
+  platforms.push(P(4560,440,520,100,'sand'));
+  platforms.push(P(4620,360,80,16,'wood'));
+  platforms.push(P(4800,330,80,16,'wood'));
+  for(let i=0;i<6;i++) coins.push(coin(4600+i*60,400));
+  checkpoints.push({x:4640,y:400,reached:false});
+  chest = {x:4900,y:380,w:60,h:46,open:false,t:0,floatT:0};
+
+  // tide setup — water rises across the run
+  tide = 540;        // y of water surface (off bottom)
+  tideTarget = 470;  // baseline
+  tideRate = 6;      // px/sec base rise
+
+  // parallax props
+  clouds=[];
+  for(let i=0;i<14;i++) clouds.push({x:rnd(0,levelW),y:rnd(30,180),s:rnd(0.5,1.2),sp:rnd(4,12)});
+  bgShips=[];
+  for(let i=0;i<6;i++) bgShips.push({x:rnd(0,levelW),y:rnd(250,330),s:rnd(0.6,1.1),bob:rnd(0,6.28)});
+}
+
+function coin(x,y){ return {x,y,t:Math.random()*6.28,got:false}; }
+function makeCannon(x,y,baseAngle,power,mode){
+  return {x,y,w:54,h:34,angle:baseAngle,baseAngle,power:power||600,mode:mode||'launch',
+    occupied:null,recoil:0,cooldown:0,charge:0,fuse:0};
+}
+function makeCrab(x,y,minx,maxx){
+  return {x,y,w:34,h:22,minx,maxx,dir:1,t:Math.random()*6.28,alive:true,vy:0,hop:0};
+}
+function makeTarget(x,y){ return {x,y,w:28,h:46,alive:true,t:Math.random()*6.28,hitFlash:0}; }
+
+//---------------------------- Players -----------------------------------
+function makePlayer(idx,x,y){
+  return {
+    idx, x, y, w:24, h:34, vx:0, vy:0,
+    spawnX:x, spawnY:y, onGround:false, facing:1,
+    coyote:0, jumpBuf:0, anim:0, animFrame:'idle', runT:0,
+    inCannon:null, flying:false, flyT:0, steer:0,
+    alive:true, deadT:0, swim:false, blink:0,
+    swipe:0, // action pose timer
+  };
+}
+let p1=null, p2=null;
+const GRAV = 2200, MOVE_ACC = 2600, MAX_SPD = 260, FRICTION = 1900,
+      JUMP_V = -760, COYOTE = 0.10, JUMPBUF = 0.12;
+
+function resetPlayers(){
+  p1 = makePlayer(0, 120, 400);
+  p2 = makePlayer(1, 160, 400);
+}
+
+//---------------------------- Game flow ---------------------------------
+function startGame(){
+  Audio.resume();
+  resetGame();
+}
+function resetGame(){
+  gold=0; lives=6;
+  buildLevel();
+  resetPlayers();
+  cam.x=0; cam.y=0; cam.shake=0;
+  state='play'; paused=false;
+  clearPressed();
+  Audio.startShanty();
+}
+
+function respawn(pl){
+  // find latest reached checkpoint, else start
+  let cx=120, cy=400;
+  for(const c of checkpoints){ if(c.reached){ cx=c.x; cy=c.y-40; } }
+  pl.x=cx; pl.y=cy; pl.vx=0; pl.vy=0;
+  pl.alive=true; pl.deadT=0; pl.inCannon=null; pl.flying=false; pl.swim=false;
+}
+function killPlayer(pl){
+  if(!pl.alive) return;
+  pl.alive=false; pl.deadT=1.0;
+  lives--;
+  Audio.sfx.hit();
+  burstSplash(pl.x+pl.w/2, pl.y+pl.h, 18);
+  if(lives<=0){ state='over'; Audio.sfx.over(); Audio.stopShanty(); }
+}
+
+//---------------------------- Physics / update --------------------------
+function rectsOverlap(a,b){
+  return a.x<b.x+b.w && a.x+a.w>b.x && a.y<b.y+b.h && a.y+a.h>b.y;
+}
+
+function controlsFor(pl){
+  if(pl.idx===0) return {left:'a',right:'d',jump:'w',act:'s'};
+  return {left:'ArrowLeft',right:'ArrowRight',jump:'ArrowUp',act:'ArrowDown'};
+}
+
+function updatePlayer(pl, dt){
+  const C = controlsFor(pl);
+  pl.blink -= dt; if(pl.blink<-0.2) pl.blink=rnd(2,5);
+
+  if(!pl.alive){
+    pl.deadT-=dt;
+    if(pl.deadT<=0 && lives>0) respawn(pl);
+    return;
+  }
+
+  // --- in cannon ---
+  if(pl.inCannon){
+    const cn = pl.inCannon;
+    // aim
+    if(keys[C.left]){ cn.angle = clamp(cn.angle-1.6*dt, -2.4, -0.25); Audio.sfx.aim&&0; }
+    if(keys[C.right]){ cn.angle = clamp(cn.angle+1.6*dt, -2.4, -0.25); }
+    cn.charge = Math.min(cn.charge+dt, 1.2);
+    // fire
+    if(consume(C.act)){
+      fireCannonLaunch(pl, cn);
+    }
+    // hide player inside the cannon
+    pl.x = cn.x + cn.w/2 - pl.w/2;
+    pl.y = cn.y + cn.h/2 - pl.h/2;
+    pl.vx=0; pl.vy=0;
+    return;
+  }
+
+  // --- flying (launched) ---
+  if(pl.flying){
+    pl.flyT-=dt;
+    // slight steer
+    if(keys[C.left])  pl.vx -= 600*dt;
+    if(keys[C.right]) pl.vx += 600*dt;
+    pl.vx = clamp(pl.vx,-520,520);
+    pl.vy += GRAV*0.78*dt;
+    pl.x += pl.vx*dt; pl.y += pl.vy*dt;
+    pl.facing = pl.vx<0?-1:1;
+    // sea-spray trail
+    if(Math.random()<0.5) spawnParticle(pl.x+pl.w/2,pl.y+pl.h/2,rnd(-20,20),rnd(-10,20),0.3,3,'#cdfcff',300);
+    // land on platform?
+    const hit = landCheck(pl);
+    if(hit){ pl.flying=false; addShake(6); burstSmoke(pl.x+pl.w/2,pl.y+pl.h,8); }
+    if(pl.flyT<=0 && pl.onGround) pl.flying=false;
+    clampWorld(pl);
+    waterCheck(pl,dt);
+    return;
+  }
+
+  // --- normal movement ---
+  let ax=0;
+  if(keys[C.left]) { ax-=MOVE_ACC; pl.facing=-1; }
+  if(keys[C.right]){ ax+=MOVE_ACC; pl.facing=1; }
+  if(pl.swim){ ax*=0.45; }
+  pl.vx += ax*dt;
+  if(ax===0){
+    const f = FRICTION*dt;
+    if(pl.vx>0) pl.vx=Math.max(0,pl.vx-f); else pl.vx=Math.min(0,pl.vx+f);
+  }
+  const maxs = pl.swim?MAX_SPD*0.5:MAX_SPD;
+  pl.vx = clamp(pl.vx,-maxs,maxs);
+
+  // coyote + jump buffer
+  pl.coyote = pl.onGround ? COYOTE : pl.coyote-dt;
+  if(consume(C.jump)) pl.jumpBuf=JUMPBUF; else pl.jumpBuf-=dt;
+  if(pl.jumpBuf>0 && (pl.coyote>0 || pl.swim)){
+    pl.vy = pl.swim?JUMP_V*0.7:JUMP_V;
+    pl.onGround=false; pl.coyote=0; pl.jumpBuf=0; pl.swim=false;
+    Audio.sfx.jump();
+    burstSmoke(pl.x+pl.w/2,pl.y+pl.h,4);
+  }
+  // variable jump height
+  if(!keys[C.jump] && pl.vy<0) pl.vy += 1600*dt;
+
+  pl.vy += (pl.swim?GRAV*0.3:GRAV)*dt;
+  if(pl.swim) pl.vy=Math.min(pl.vy,120);
+
+  // move + collide
+  moveAndCollide(pl, dt);
+
+  // enter cannon
+  if(consume(C.act)){
+    for(const cn of cannons){
+      if(!cn.occupied){
+        const cb={x:cn.x,y:cn.y,w:cn.w,h:cn.h};
+        if(rectsOverlap(pl,cb)){
+          cn.occupied=pl; pl.inCannon=cn; cn.angle=cn.baseAngle; cn.charge=0;
+          break;
+        }
+      }
+    }
+  }
+
+  // anim selection
+  if(!pl.onGround){
+    pl.animFrame = pl.vy<0 ? 'jump' : 'fall';
+  } else if(Math.abs(pl.vx)>20){
+    pl.runT += dt*Math.abs(pl.vx)/60;
+    pl.animFrame = 'run'+(Math.floor(pl.runT)%6);
+  } else {
+    pl.animFrame='idle';
+  }
+  if(pl.swipe>0){ pl.swipe-=dt; pl.animFrame='swipe'; }
+
+  clampWorld(pl);
+  waterCheck(pl,dt);
+
+  // crab collisions
+  for(const cr of crabs){
+    if(!cr.alive) continue;
+    if(rectsOverlap(pl,cr)){
+      // stomp?
+      if(pl.vy>120 && pl.y+pl.h < cr.y+cr.h*0.6){
+        cr.alive=false; pl.vy=JUMP_V*0.6; Audio.sfx.enemy();
+        burstDebris(cr.x+cr.w/2,cr.y,8);
+        addShake(3);
+      } else {
+        killPlayer(pl);
+      }
+    }
+  }
+}
+
+function fireCannonLaunch(pl, cn){
+  const power = cn.power * (0.7 + 0.3*(cn.charge/1.2));
+  pl.inCannon=null; cn.occupied=null; cn.recoil=1.0; cn.charge=0;
+  if(cn.mode==='ball'){
+    // shoot a cannonball forward, player stays/pops out
+    cballs.push({x:cn.x+cn.w/2,y:cn.y+cn.h/2,
+      vx:Math.cos(cn.angle)*900,vy:Math.sin(cn.angle)*900,life:3,fromPlayer:true});
+    pl.x = cn.x + (Math.cos(cn.angle)>0? cn.w+4 : -pl.w-4);
+    pl.y = cn.y - 8;
+    pl.vy = -120;
+    Audio.sfx.cannon();
+    addShake(10);
+    burstSmoke(cn.x+cn.w/2+Math.cos(cn.angle)*30, cn.y+cn.h/2+Math.sin(cn.angle)*30, 14);
+    burstSpark(cn.x+cn.w/2+Math.cos(cn.angle)*30, cn.y+cn.h/2+Math.sin(cn.angle)*30, 8, '#ffd24d');
+  } else {
+    // launch the player as a projectile
+    pl.vx = Math.cos(cn.angle)*power;
+    pl.vy = Math.sin(cn.angle)*power;
+    pl.flying=true; pl.flyT=2.2; pl.onGround=false;
+    pl.x = cn.x+cn.w/2-pl.w/2 + Math.cos(cn.angle)*30;
+    pl.y = cn.y+cn.h/2-pl.h/2 + Math.sin(cn.angle)*30;
+    Audio.sfx.cannon(); Audio.sfx.whoosh();
+    addShake(14);
+    burstSmoke(cn.x+cn.w/2+Math.cos(cn.angle)*30, cn.y+cn.h/2+Math.sin(cn.angle)*30, 18);
+    burstSpark(cn.x+cn.w/2+Math.cos(cn.angle)*30, cn.y+cn.h/2+Math.sin(cn.angle)*30, 12, '#ffd24d');
+  }
+}
+
+function moveAndCollide(pl, dt){
+  // X
+  pl.x += pl.vx*dt;
+  for(const pf of platforms){
+    if(rectsOverlap(pl,pf)){
+      if(pl.vx>0) pl.x = pf.x - pl.w;
+      else if(pl.vx<0) pl.x = pf.x + pf.w;
+      pl.vx=0;
+    }
+  }
+  // Y
+  pl.onGround=false;
+  pl.y += pl.vy*dt;
+  for(const pf of platforms){
+    if(rectsOverlap(pl,pf)){
+      if(pl.vy>0){ pl.y=pf.y-pl.h; pl.onGround=true; if(pl.vy>500){ burstSmoke(pl.x+pl.w/2,pl.y+pl.h,3);} pl.vy=0; }
+      else if(pl.vy<0){ pl.y=pf.y+pf.h; pl.vy=0; }
+    }
+  }
+}
+
+function landCheck(pl){
+  // for flying player — same as Y collision but returns whether landed on top
+  for(const pf of platforms){
+    if(rectsOverlap(pl,pf)){
+      if(pl.vy>0 && pl.y+pl.h-pl.vy*0.05 <= pf.y+12){
+        pl.y=pf.y-pl.h; pl.onGround=true; pl.vy=0; pl.vx*=0.4;
+        return true;
+      } else {
+        // side / bottom — push out, keep flying
+        if(pl.vx>0) pl.x=pf.x-pl.w; else if(pl.vx<0) pl.x=pf.x+pf.w;
+        pl.vx*=-0.3;
+      }
+    }
+  }
+  return false;
+}
+
+function clampWorld(pl){
+  pl.x = clamp(pl.x, 0, levelW-pl.w);
+  if(pl.y>VH+200){ killPlayer(pl); }
+}
+
+function waterCheck(pl,dt){
+  const surf = tide;
+  if(pl.y+pl.h > surf){
+    if(pl.y+pl.h > surf+70){
+      // deep water — danger
+      killPlayer(pl);
+    } else {
+      pl.swim=true;
+      if(Math.random()<0.3) burstSplash(pl.x+pl.w/2, surf, 2);
+    }
+  } else pl.swim=false;
+}
+
+//---------------------------- Update world ------------------------------
+function updateCannons(dt){
+  for(const cn of cannons){
+    if(cn.recoil>0) cn.recoil-=dt*3;
+    if(cn.occupied){
+      // tiny aim sound spacing handled by aim, keep visuals
+    }
+  }
+}
+function updateCannonballs(dt){
+  for(let i=cballs.length-1;i>=0;i--){
+    const b=cballs[i];
+    b.life-=dt; b.vy+=GRAV*0.55*dt;
+    b.x+=b.vx*dt; b.y+=b.vy*dt;
+    if(Math.random()<0.4) spawnParticle(b.x,b.y,rnd(-10,10),rnd(-10,10),0.25,3,'#777',0);
+    let dead=b.life<=0;
+    // hit targets
+    for(const t of targets){
+      if(t.alive && b.x>t.x && b.x<t.x+t.w && b.y>t.y && b.y<t.y+t.h){
+        t.alive=false; t.hitFlash=0.3; dead=true;
+        Audio.sfx.enemy(); addShake(5);
+        burstDebris(t.x+t.w/2,t.y+t.h/2,12);
+        gold+=10;
+      }
+    }
+    // hit crabs
+    for(const cr of crabs){
+      if(cr.alive && b.x>cr.x && b.x<cr.x+cr.w && b.y>cr.y && b.y<cr.y+cr.h){
+        cr.alive=false; dead=true; Audio.sfx.enemy(); burstDebris(cr.x+cr.w/2,cr.y,8);
+      }
+    }
+    // platform collision
+    for(const pf of platforms){
+      if(b.x>pf.x&&b.x<pf.x+pf.w&&b.y>pf.y&&b.y<pf.y+pf.h){ dead=true; burstSmoke(b.x,b.y,5); }
+    }
+    if(b.y>tide){ dead=true; burstSplash(b.x,tide,8); Audio.sfx.splash(); }
+    if(dead) cballs.splice(i,1);
+  }
+}
+function updateCrabs(dt){
+  for(const cr of crabs){
+    if(!cr.alive) continue;
+    cr.t+=dt*6;
+    cr.x += cr.dir*46*dt;
+    if(cr.x<cr.minx){ cr.x=cr.minx; cr.dir=1; }
+    if(cr.x+cr.w>cr.maxx){ cr.x=cr.maxx-cr.w; cr.dir=-1; }
+  }
+}
+function updateCoins(dt){
+  for(const c of coins){
+    if(c.got) continue;
+    c.t+=dt*5;
+    for(const pl of [p1,p2]){
+      if(pl.alive && Math.abs((pl.x+pl.w/2)-c.x)<24 && Math.abs((pl.y+pl.h/2)-c.y)<26){
+        c.got=true; gold+=5; Audio.sfx.coin(); burstGold(c.x,c.y,8);
+      }
+    }
+  }
+}
+function updateChest(dt){
+  chest.floatT+=dt*2;
+  if(chest.open) chest.t+=dt;
+  for(const pl of [p1,p2]){
+    if(pl.alive && !chest.open && rectsOverlap(pl,chest)){
+      chest.open=true; Audio.sfx.chest(); burstGold(chest.x+chest.w/2,chest.y,30);
+      setTimeout(()=>{ if(state==='play'){ state='win'; Audio.sfx.win(); Audio.stopShanty(); } }, 700);
+    }
+  }
+}
+function updateCheckpoints(){
+  for(const c of checkpoints){
+    if(c.reached) continue;
+    for(const pl of [p1,p2]){
+      if(pl.alive && Math.abs((pl.x+pl.w/2)-c.x)<40 && Math.abs((pl.y)-(c.y-20))<60){
+        c.reached=true; burstGold(c.x,c.y-30,10); Audio.sfx.coin();
+      }
+    }
+  }
+}
+function updateTide(dt){
+  // rising tide — accelerates slightly with player progress
+  const prog = Math.max(p1.x,p2.x)/levelW;
+  tideTarget = 480 - prog*120; // surface rises (smaller y) as you go
+  tideRate = 5 + prog*8;
+  tide += (tideTarget-tide>0? -tideRate : tideRate)*dt; // creep toward target
+  // ensure monotone-ish rise: move tide toward target
+  tide = lerp(tide, tideTarget, clamp(dt*0.4,0,1));
+}
+function updateCamera(dt){
+  const cx = (p1.x+p2.x)/2 + 12;
+  const cy = (p1.y+p2.y)/2;
+  let tx = clamp(cx - VW/2, 0, levelW-VW);
+  let ty = clamp(cy - VH/2 - 30, -60, 120);
+  cam.x = lerp(cam.x, tx, clamp(dt*4,0,1));
+  cam.y = lerp(cam.y, ty, clamp(dt*4,0,1));
+  if(cam.shake>0) cam.shake=Math.max(0,cam.shake-dt*40);
+}
+
+//---------------------------- Sprite drawing ----------------------------
+// Pixel-art pirate via fillRect grid. px = pixel size.
+function px(x,y,w,h,c){ ctx.fillStyle=c; ctx.fillRect(Math.round(x),Math.round(y),Math.round(w),Math.round(h)); }
+
+function drawPirate(pl){
+  const f = pl.idx===0
+    ? {coat:'#c0392b',coatD:'#8e2a1e',hat:'#2b1d12',cuff:'#f4d58d',skin:'#e8b894',sash:'#f1c40f',boot:'#3a2415'}
+    : {coat:'#2e8b57',coatD:'#1f6340',hat:'#1c2b1a',cuff:'#dfe6c8',skin:'#e3b18c',sash:'#e74c3c',boot:'#2f2a18'};
+  const s = 2; // pixel scale
+  ctx.save();
+  // anchor at feet center; flip by facing
+  const baseX = pl.x + pl.w/2;
+  const baseY = pl.y + pl.h;
+  ctx.translate(Math.round(baseX), Math.round(baseY));
+  if(pl.facing<0) ctx.scale(-1,1);
+
+  // animation offsets
+  let legA=0, legB=0, armSwing=0, bodyY=0, headY=0;
+  const fr = (typeof pl.animFrame==='string') ? pl.animFrame : 'idle';
+  if(fr.startsWith('run')){
+    const i = parseInt(fr.slice(3))||0;
+    const ph = i/6*Math.PI*2;
+    legA = Math.sin(ph)*5; legB=-Math.sin(ph)*5;
+    armSwing = Math.sin(ph)*4;
+    bodyY = -Math.abs(Math.sin(ph*2))*2;
+  } else if(fr==='jump'){ legA=-3; legB=3; armSwing=-5; bodyY=-1; }
+  else if(fr==='fall'){ legA=4; legB=-2; armSwing=5; }
+  else if(fr==='idle'){ bodyY = Math.sin(pl.anim*2)*1; headY=bodyY; }
+  else if(fr==='swipe'){ armSwing=8; }
+  if(pl.flying){ bodyY=-2; armSwing=-6; legA=-4; legB=4; }
+
+  const ox=-12, oy=-34; // top-left of 24x34 sprite box in local coords
+  // legs (boots)
+  px(ox+5*s+legA, oy+13*s, 4, 5*s, f.boot);
+  px(ox+8*s+legB, oy+13*s, 4, 5*s, f.boot);
+  px(ox+5*s+legA, oy+16*s, 4, 2, '#1a1008');
+  px(ox+8*s+legB, oy+16*s, 4, 2, '#1a1008');
+
+  // coat body
+  px(ox+3*s, oy+8*s+bodyY, 6*s, 6*s, f.coat);
+  px(ox+3*s, oy+12*s+bodyY, 6*s, 2*s, f.coatD);
+  // sash
+  px(ox+3*s, oy+11*s+bodyY, 6*s, 2, f.sash);
+  // belt buckle
+  px(ox+5*s, oy+11*s+bodyY, 4, 3, '#f1c40f');
+
+  // arms
+  px(ox+2*s, oy+8*s+bodyY-armSwing*0.3, 2*s, 5*s, f.coatD); // back arm
+  px(ox+8*s, oy+8*s+bodyY+armSwing*0.3, 2*s, 5*s, f.coat);  // front arm
+  px(ox+8*s, oy+12*s+bodyY+armSwing*0.3, 2*s, 2, f.skin);   // hand
+
+  // cutlass on swipe
+  if(fr==='swipe'){
+    px(ox+10*s, oy+9*s+bodyY, 12, 3, '#e0e0e0');
+    px(ox+20, oy+8*s+bodyY, 3, 6, '#caa24a');
+  }
+
+  // neck / head
+  px(ox+5*s, oy+5*s+bodyY+headY, 4*s, 4*s, f.skin);
+  // beard hint (p2) / face shading
+  px(ox+5*s, oy+8*s+bodyY+headY, 4*s, 1*s, pl.idx===1?'#4a3a22':f.skin);
+  // eye / eyepatch (p1 eyepatch)
+  if(pl.idx===0){
+    px(ox+7*s, oy+6*s+bodyY+headY, 2, 2, '#1a1008'); // visible eye
+    px(ox+5*s-1, oy+6*s+bodyY+headY, 2*s+1, 2, '#1a1008'); // patch strap
+  } else {
+    px(ox+7*s, oy+6*s+bodyY+headY, 2, 2, '#1a1008');
+    px(ox+5*s, oy+6*s+bodyY+headY, 2, 2, '#1a1008');
+  }
+  if(pl.blink<0){ /* blink: skip eye highlight */ }
+
+  // hat (tricorne) / bandana
+  px(ox+4*s, oy+3*s+bodyY+headY, 6*s, 2*s, f.hat);
+  px(ox+3*s, oy+4*s+bodyY+headY, 8*s, 2, f.hat);
+  // hat emblem (skull dot)
+  px(ox+6*s, oy+3*s+bodyY+headY, 4, 3, '#f4f0d8');
+
+  ctx.restore();
+
+  // "in cannon" indicator handled by cannon draw
+}
+
+//---------------------------- Prop drawing ------------------------------
+function drawPlatform(pf){
+  const x=pf.x-cam.x, y=pf.y-cam.y;
+  if(x>VW||x+pf.w<0) return;
+  if(pf.type==='sand'){
+    px(x,y,pf.w,pf.h,'#e9cf8a');
+    px(x,y,pf.w,4,'#f4e0a8');
+    for(let i=0;i<pf.w;i+=14) px(x+i+ (i%28?4:0), y+8, 3,3,'#d9bb70');
+    px(x,y+pf.h-6,pf.w,6,'#caa75a');
+  } else if(pf.type==='rock'){
+    px(x,y,pf.w,pf.h,'#6b5d52');
+    px(x,y,pf.w,5,'#8a7a6c');
+    for(let i=0;i<pf.w;i+=18){ px(x+i,y+10,8,6,'#5a4d44'); }
+    px(x,y+pf.h-7,pf.w,7,'#4a3f37');
+    // moss
+    for(let i=4;i<pf.w-8;i+=22) px(x+i,y+2,10,3,'#5b7d3a');
+  } else if(pf.type==='crate'){
+    px(x,y,pf.w,pf.h,'#a06a35');
+    px(x,y,pf.w,3,'#bb7e44'); px(x,y+pf.h-3,pf.w,3,'#7a4e25');
+    px(x+pf.w/2-1,y,2,pf.h,'#7a4e25');
+    px(x,y+pf.h/2-1,pf.w,2,'#7a4e25');
+  } else { // wood deck/plank
+    px(x,y,pf.w,pf.h,'#9c6b3c');
+    px(x,y,pf.w,4,'#b67f4a');
+    for(let i=0;i<pf.w;i+=24) px(x+i,y,2,pf.h,'#7c5430');
+    px(x,y+pf.h-4,pf.w,4,'#6e4a2a');
+    // nails
+    for(let i=10;i<pf.w;i+=48){ px(x+i,y+5,2,2,'#5a3c22'); px(x+i,y+pf.h-7,2,2,'#5a3c22'); }
+  }
+}
+
+function drawCannon(cn){
+  const x=cn.x-cam.x, y=cn.y-cam.y;
+  if(x>VW+80||x+cn.w<-80) return;
+  ctx.save();
+  ctx.translate(Math.round(x+cn.w/2), Math.round(y+cn.h/2));
+  // wheels / base
+  px(-cn.w/2, cn.h/2-8, cn.w, 10, '#6e4a2a');
+  ctx.fillStyle='#3a2415';
+  ctx.beginPath(); ctx.arc(-cn.w/2+8, cn.h/2-2, 7, 0, 6.28); ctx.fill();
+  ctx.beginPath(); ctx.arc(cn.w/2-8, cn.h/2-2, 7, 0, 6.28); ctx.fill();
+  // barrel rotated to aim
+  ctx.save();
+  ctx.rotate(cn.angle + (cn.occupied?0:0));
+  const rec = cn.recoil>0? -cn.recoil*8 : 0;
+  // dark iron barrel
+  ctx.fillStyle='#2c2c30';
+  ctx.fillRect(rec-6,-9,44,18);
+  ctx.fillStyle='#44444a';
+  ctx.fillRect(rec-6,-9,44,4);
+  ctx.fillStyle='#1a1a1e';
+  ctx.fillRect(rec+34,-10,6,20); // muzzle ring
+  // bands
+  ctx.fillStyle='#5a5a60';
+  ctx.fillRect(rec+6,-9,3,18); ctx.fillRect(rec+20,-9,3,18);
+  ctx.restore();
+  ctx.restore();
+
+  // aim guide when occupied
+  if(cn.occupied){
+    const sx=cn.x+cn.w/2-cam.x, sy=cn.y+cn.h/2-cam.y;
+    const power=cn.power*(0.7+0.3*(cn.charge/1.2));
+    let vx=Math.cos(cn.angle)*power, vy=Math.sin(cn.angle)*power;
+    let pxp=sx, pyp=sy;
+    ctx.fillStyle='rgba(255,233,120,0.85)';
+    for(let t=0;t<26;t++){
+      const dt=0.045;
+      vy += (cn.mode==='ball'?GRAV*0.55:GRAV*0.78)*dt;
+      pxp+=vx*dt; pyp+=vy*dt;
+      if(t%2===0){ ctx.globalAlpha=clamp(1-t/28,0,1); ctx.fillRect(pxp-2,pyp-2,4,4); }
+    }
+    ctx.globalAlpha=1;
+    // charge bar
+    px(sx-22,sy-34, 44, 6, 'rgba(0,0,0,.5)');
+    px(sx-21,sy-33, 42*(cn.charge/1.2), 4, '#ffd24d');
+    // prompt
+    ctx.fillStyle='#fff'; ctx.font='10px monospace'; ctx.textAlign='center';
+    ctx.fillText(cn.mode==='ball'?'AIM ← → · FIRE':'AIM ← → · LAUNCH', sx, sy-40);
+  }
+}
+
+function drawCoin(c){
+  if(c.got) return;
+  const x=c.x-cam.x, y=c.y-cam.y+Math.sin(c.t)*3;
+  if(x<-20||x>VW+20) return;
+  const wd = Math.abs(Math.cos(c.t))*8+2; // spin
+  ctx.save();
+  ctx.translate(x,y);
+  ctx.fillStyle='#caa12e';
+  ctx.fillRect(-wd/2-1,-9,wd+2,18);
+  ctx.fillStyle='#ffd84d';
+  ctx.fillRect(-wd/2,-8,wd,16);
+  if(wd>4){
+    ctx.fillStyle='#fff2a8';
+    ctx.fillRect(-wd/4,-5,Math.max(1,wd/2),3);
+    ctx.fillStyle='#b8860b';
+    ctx.fillRect(-2,-3,4,6); // $ hint
+  }
+  ctx.restore();
+}
+
+function drawCrab(cr){
+  if(!cr.alive) return;
+  const x=cr.x-cam.x, y=cr.y-cam.y;
+  if(x<-40||x>VW+40) return;
+  const leg=Math.sin(cr.t)*2;
+  ctx.save();
+  // body
+  px(x+4,y+6,26,12,'#d94a2a');
+  px(x+4,y+6,26,3,'#f06a44');
+  px(x+8,y+16,18,3,'#a8341a');
+  // legs
+  for(let i=0;i<3;i++){
+    px(x+6+i*7, y+16, 3, 5+leg*(i%2?1:-1), '#a8341a');
+  }
+  // claws
+  px(x-2,y+8,6,6,'#f06a44'); px(x+30,y+8,6,6,'#f06a44');
+  px(x-3,y+8,3,3,'#d94a2a'); px(x+33,y+8,3,3,'#d94a2a');
+  // eyes
+  px(x+10,y+2,3,5,'#fff'); px(x+21,y+2,3,5,'#fff');
+  px(x+11,y+4,2,2,'#000'); px(x+22,y+4,2,2,'#000');
+  ctx.restore();
+}
+
+function drawTarget(t){
+  const x=t.x-cam.x, y=t.y-cam.y+Math.sin(t.t+performance.now()/600)*2;
+  if(!t.alive){ return; }
+  if(x<-40||x>VW+40) return;
+  // barrel target
+  px(x,y,t.w,t.h,'#8a5a2b');
+  px(x,y,t.w,4,'#a06a35'); px(x,y+t.h-4,t.w,4,'#6e4220');
+  px(x,y+t.h/2-3,t.w,6,'#6e4220');
+  // bullseye
+  ctx.fillStyle='#e74c3c'; ctx.beginPath(); ctx.arc(x+t.w/2,y+t.h/2,9,0,6.28); ctx.fill();
+  ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(x+t.w/2,y+t.h/2,6,0,6.28); ctx.fill();
+  ctx.fillStyle='#e74c3c'; ctx.beginPath(); ctx.arc(x+t.w/2,y+t.h/2,3,0,6.28); ctx.fill();
+}
+
+function drawCannonball(b){
+  const x=b.x-cam.x, y=b.y-cam.y;
+  ctx.fillStyle='#222';
+  ctx.beginPath(); ctx.arc(x,y,6,0,6.28); ctx.fill();
+  ctx.fillStyle='#555'; ctx.beginPath(); ctx.arc(x-2,y-2,2,0,6.28); ctx.fill();
+}
+
+function drawChest(){
+  const x=chest.x-cam.x, y=chest.y-cam.y+Math.sin(chest.floatT)*2;
+  // base
+  px(x,y+18,chest.w,chest.h-18,'#7a4e25');
+  px(x,y+18,chest.w,4,'#9c6b3c');
+  // lid
+  const lidA = chest.open? -0.9 : 0;
+  ctx.save();
+  ctx.translate(x, y+18);
+  ctx.rotate(lidA);
+  px(0,-16,chest.w,16,'#8a5a2b');
+  px(0,-16,chest.w,4,'#a06a35');
+  ctx.restore();
+  // bands
+  px(x+8,y+18,4,chest.h-18,'#caa24a');
+  px(x+chest.w-12,y+18,4,chest.h-18,'#caa24a');
+  // lock
+  px(x+chest.w/2-4,y+24,8,8,'#ffd24d');
+  if(chest.open){
+    // glowing gold inside
+    ctx.fillStyle='#ffe066';
+    px(x+6,y+12,chest.w-12,10,'#ffe066');
+    for(let i=0;i<6;i++){
+      const gx=x+8+i*8+Math.sin(chest.floatT+i)*2;
+      px(gx,y+8+Math.sin(chest.t*4+i)*3,5,5,'#ffd24d');
+    }
+    ctx.globalAlpha=0.3+Math.sin(chest.t*6)*0.15;
+    ctx.fillStyle='#fff7c0';
+    ctx.beginPath(); ctx.arc(x+chest.w/2,y+10,30,0,6.28); ctx.fill();
+    ctx.globalAlpha=1;
+  }
+}
+
+//---------------------------- Background --------------------------------
+function drawBackground(){
+  // sky gradient
+  const g = ctx.createLinearGradient(0,0,0,VH);
+  g.addColorStop(0,'#7ec8e3'); g.addColorStop(0.5,'#aee3ec'); g.addColorStop(1,'#d8f3ee');
+  ctx.fillStyle=g; ctx.fillRect(0,0,VW,VH);
+
+  // sun
+  const sunx = 150 - cam.x*0.02, suny=90;
+  ctx.fillStyle='#fff3c0';
+  ctx.globalAlpha=0.9; ctx.beginPath(); ctx.arc(sunx,suny,40,0,6.28); ctx.fill();
+  ctx.globalAlpha=0.25; ctx.beginPath(); ctx.arc(sunx,suny,64,0,6.28); ctx.fill();
+  ctx.globalAlpha=1;
+
+  // far clouds (parallax 0.15)
+  for(const c of clouds){
+    const x=c.x-cam.x*0.15;
+    const xm=((x%(levelW+400))+levelW+400)%(levelW+400)-200;
+    if(xm<-120||xm>VW+120) continue;
+    drawCloud(xm, c.y, c.s);
+  }
+
+  // distant islands / ships (parallax 0.3)
+  for(const sh of bgShips){
+    const x=sh.x-cam.x*0.3;
+    const xm=((x%(levelW))+levelW)%levelW;
+    if(xm<-160||xm>VW+160) continue;
+    drawBgShip(xm, sh.y+Math.sin(performance.now()/900+sh.bob)*3, sh.s);
+  }
+
+  // ocean horizon band (parallax 0.4)
+  const horY = 320 - cam.y*0.4;
+  ctx.fillStyle='#3fa9b8'; ctx.fillRect(0,horY,VW,VH-horY);
+  // mid waves
+  ctx.fillStyle='#57bcc7';
+  for(let i=0;i<VW;i+=40){
+    const wy=horY+8+Math.sin(i*0.05+performance.now()/700)*4;
+    ctx.fillRect(i,wy,40,6);
+  }
+}
+function drawCloud(x,y,s){
+  ctx.fillStyle='rgba(255,255,255,0.92)';
+  ctx.beginPath();
+  ctx.arc(x,y,16*s,0,6.28);
+  ctx.arc(x+18*s,y+4*s,20*s,0,6.28);
+  ctx.arc(x+40*s,y,15*s,0,6.28);
+  ctx.arc(x+20*s,y-8*s,16*s,0,6.28);
+  ctx.fill();
+}
+function drawBgShip(x,y,s){
+  ctx.globalAlpha=0.55;
+  // hull
+  ctx.fillStyle='#5b6b78';
+  ctx.fillRect(x,y, 60*s, 14*s);
+  ctx.beginPath(); ctx.moveTo(x,y); ctx.lineTo(x+8*s,y+14*s); ctx.lineTo(x,y+14*s); ctx.fill();
+  // mast + sail
+  ctx.fillStyle='#46555f'; ctx.fillRect(x+28*s,y-30*s,3,30*s);
+  ctx.fillStyle='#cdd6dc';
+  ctx.beginPath(); ctx.moveTo(x+12*s,y-28*s); ctx.lineTo(x+28*s,y-28*s); ctx.lineTo(x+28*s,y-4*s); ctx.lineTo(x+12*s,y-10*s); ctx.fill();
+  ctx.globalAlpha=1;
+}
+
+//---------------------------- Water surface (foreground) ----------------
+function drawWater(){
+  const surf = tide-cam.y;
+  if(surf>VH) return;
+  // body
+  const g=ctx.createLinearGradient(0,surf,0,VH);
+  g.addColorStop(0,'rgba(64,200,210,0.78)');
+  g.addColorStop(0.4,'rgba(38,150,170,0.9)');
+  g.addColorStop(1,'rgba(20,90,120,0.96)');
+  ctx.fillStyle=g;
+  ctx.fillRect(0,surf,VW,VH-surf);
+  // rippling surface line
+  ctx.fillStyle='rgba(220,255,255,0.7)';
+  const tnow=performance.now()/400;
+  for(let i=0;i<VW;i+=8){
+    const wy=surf+Math.sin(i*0.08+tnow)*3+Math.sin(i*0.21+tnow*1.6)*2;
+    ctx.fillRect(i,wy,8,3);
+  }
+  // deep-water danger shimmer
+  ctx.fillStyle='rgba(255,255,255,0.07)';
+  for(let i=0;i<VW;i+=24){
+    ctx.fillRect((i+performance.now()/30)%VW, surf+24+Math.sin(i+tnow)*6, 14, 2);
+  }
+}
+
+//---------------------------- HUD ---------------------------------------
+function drawHUD(){
+  // panel
+  ctx.fillStyle='rgba(20,30,45,0.55)';
+  ctx.fillRect(10,10,250,58);
+  ctx.fillStyle='#0a1626'; ctx.fillRect(10,10,250,2);
+  // gold
+  ctx.fillStyle='#ffd24d'; ctx.beginPath(); ctx.arc(30,32,9,0,6.28); ctx.fill();
+  ctx.fillStyle='#b8860b'; ctx.fillRect(28,28,4,8);
+  ctx.fillStyle='#ffe9b8'; ctx.font='bold 20px Trebuchet MS'; ctx.textAlign='left';
+  ctx.fillText(gold, 46, 39);
+  // lives (hearts)
+  for(let i=0;i<6;i++){
+    const hx=130+i*20, hy=26;
+    ctx.fillStyle = i<lives? '#e74c3c':'rgba(255,255,255,0.18)';
+    ctx.fillRect(hx,hy,5,6); ctx.fillRect(hx+7,hy,5,6); ctx.fillRect(hx+2,hy+5,8,5); ctx.fillRect(hx+4,hy+9,4,3);
+  }
+  ctx.fillStyle='#ffe9b8'; ctx.font='10px monospace'; ctx.fillText('LIVES', 130, 60);
+
+  // tide indicator (right)
+  const tw=20, th=160, tx=VW-44, ty=24;
+  ctx.fillStyle='rgba(20,30,45,0.55)'; ctx.fillRect(tx-6,ty-6,tw+12,th+30);
+  ctx.fillStyle='rgba(255,255,255,0.12)'; ctx.fillRect(tx,ty,tw,th);
+  // water fill based on tideTarget (lower y target = higher level = more fill)
+  const tideLevel = clamp((480-tideTarget)/120,0,1);
+  const fillH = th*tideLevel;
+  const wg=ctx.createLinearGradient(0,ty+th-fillH,0,ty+th);
+  wg.addColorStop(0,'#5ed0db'); wg.addColorStop(1,'#1f7a9a');
+  ctx.fillStyle=wg; ctx.fillRect(tx,ty+th-fillH,tw,fillH);
+  ctx.fillStyle='#cdfcff'; ctx.fillRect(tx,ty+th-fillH,tw,2);
+  ctx.fillStyle='#ffe9b8'; ctx.font='10px monospace'; ctx.textAlign='center';
+  ctx.fillText('TIDE', tx+tw/2, ty+th+16);
+
+  // progress hint
+  const prog=clamp(Math.max(p1.x,p2.x)/levelW,0,1);
+  ctx.fillStyle='rgba(20,30,45,0.55)'; ctx.fillRect(VW/2-110,12,220,12);
+  ctx.fillStyle='#ffd24d'; ctx.fillRect(VW/2-108,14,216*prog,8);
+  ctx.fillStyle='#ffe9b8'; ctx.font='9px monospace'; ctx.textAlign='center';
+  ctx.fillText('TO THE TREASURE', VW/2, 34);
+
+  if(Audio.isMuted()){ ctx.fillStyle='#ff9a9a'; ctx.font='11px monospace'; ctx.textAlign='right'; ctx.fillText('MUTED', VW-12, VH-12); }
+}
+
+//---------------------------- Screens -----------------------------------
+function drawTitle(){
+  drawBackground();
+  drawWater();
+  // dim
+  ctx.fillStyle='rgba(10,22,38,0.35)'; ctx.fillRect(0,0,VW,VH);
+
+  ctx.textAlign='center';
+  // title with shadow
+  ctx.font='bold 70px Trebuchet MS';
+  ctx.fillStyle='#1a1008'; ctx.fillText("PIRATE'S PLUNDER", VW/2+4, 134);
+  ctx.fillStyle='#ffd24d'; ctx.fillText("PIRATE'S PLUNDER", VW/2, 130);
+  ctx.font='bold 18px Trebuchet MS';
+  ctx.fillStyle='#ffe9b8'; ctx.fillText('A 2-Player Co-op Cannon-Launch Treasure Run', VW/2, 168);
+
+  // demo pirates
+  const dp1=makePlayer(0,VW/2-120,300); dp1.anim=performance.now()/500; dp1.animFrame='idle'; dp1.facing=1;
+  const dp2=makePlayer(1,VW/2+96,300); dp2.anim=performance.now()/500; dp2.animFrame='idle'; dp2.facing=-1;
+  const sc=cam.x, scy=cam.y; cam.x=0; cam.y=0;
+  drawPirate(dp1); drawPirate(dp2); cam.x=sc; cam.y=scy;
+
+  // control panels
+  ctx.font='14px monospace'; ctx.textAlign='left';
+  const lx=VW/2-300, rx=VW/2+60, ty=360;
+  ctx.fillStyle='rgba(20,30,45,0.5)'; ctx.fillRect(lx-16,ty-26,260,120); ctx.fillRect(rx-16,ty-26,280,120);
+  ctx.fillStyle='#ff8a6a'; ctx.font='bold 15px monospace'; ctx.fillText('P1 — RED CAPTAIN', lx, ty-6);
+  ctx.fillStyle='#ffe9b8'; ctx.font='13px monospace';
+  ctx.fillText('A / D  — move', lx, ty+18);
+  ctx.fillText('W      — jump', lx, ty+38);
+  ctx.fillText('S      — enter / fire cannon', lx, ty+58);
+  ctx.fillText('A/D in cannon — aim', lx, ty+78);
+
+  ctx.fillStyle='#7be08a'; ctx.font='bold 15px monospace'; ctx.fillText('P2 — GREEN BUCCANEER', rx, ty-6);
+  ctx.fillStyle='#ffe9b8'; ctx.font='13px monospace';
+  ctx.fillText('← / →  — move', rx, ty+18);
+  ctx.fillText('↑      — jump', rx, ty+38);
+  ctx.fillText('↓      — enter / fire cannon', rx, ty+58);
+  ctx.fillText('←/→ in cannon — aim', rx, ty+78);
+
+  ctx.textAlign='center'; ctx.fillStyle='#ffe9b8'; ctx.font='13px monospace';
+  ctx.fillText('Hop in CANNONS to launch across the sea • grab GOLD • beat the rising TIDE • open the CHEST', VW/2, 510);
+  const blink=Math.sin(performance.now()/300)>0;
+  ctx.font='bold 22px Trebuchet MS'; ctx.fillStyle=blink?'#ffd24d':'#c79a2e';
+  ctx.fillText('Press ENTER to set sail', VW/2, 500-12+30);
+}
+
+function drawEndScreen(won){
+  // dim over a frozen world frame
+  ctx.fillStyle=won?'rgba(10,40,22,0.55)':'rgba(40,12,12,0.6)';
+  ctx.fillRect(0,0,VW,VH);
+  ctx.textAlign='center';
+  ctx.font='bold 60px Trebuchet MS';
+  ctx.fillStyle='#1a1008';
+  ctx.fillText(won?'TREASURE CLAIMED!':'LOST AT SEA', VW/2+3, 203);
+  ctx.fillStyle=won?'#ffd24d':'#ff7a6a';
+  ctx.fillText(won?'TREASURE CLAIMED!':'LOST AT SEA', VW/2, 200);
+  ctx.font='bold 26px Trebuchet MS'; ctx.fillStyle='#ffe9b8';
+  ctx.fillText('Gold Plundered: '+gold, VW/2, 260);
+  if(won){
+    ctx.font='16px monospace'; ctx.fillStyle='#cdfcff';
+    ctx.fillText('Ye sailed the seas and split the loot, mateys!', VW/2, 300);
+  } else {
+    ctx.font='16px monospace'; ctx.fillStyle='#ffcaca';
+    ctx.fillText('The tide took ye both...', VW/2, 300);
+  }
+  const blink=Math.sin(performance.now()/300)>0;
+  ctx.font='bold 22px Trebuchet MS'; ctx.fillStyle=blink?'#ffd24d':'#c79a2e';
+  ctx.fillText('Press ENTER or R to sail again', VW/2, 360);
+}
+
+//---------------------------- World render ------------------------------
+function renderWorld(){
+  drawBackground();
+
+  // shake offset
+  let sx=0, sy=0;
+  if(cam.shake>0){ sx=rnd(-cam.shake,cam.shake); sy=rnd(-cam.shake,cam.shake); }
+  ctx.save();
+  ctx.translate(sx,sy);
+
+  // platforms
+  for(const pf of platforms) drawPlatform(pf);
+  // checkpoints (flags)
+  for(const c of checkpoints){
+    const x=c.x-cam.x, y=c.y-cam.y;
+    if(x<-20||x>VW+20) continue;
+    px(x,y-36,3,40,'#5a3c22');
+    ctx.fillStyle=c.reached?'#5ed06a':'#c0392b';
+    ctx.beginPath(); ctx.moveTo(x+3,y-36); ctx.lineTo(x+22,y-30); ctx.lineTo(x+3,y-24); ctx.fill();
+    if(c.reached){ ctx.fillStyle='#fff'; ctx.fillRect(x+8,y-32,3,3); }
+  }
+  // targets
+  for(const t of targets) drawTarget(t);
+  // coins
+  for(const c of coins) drawCoin(c);
+  // crabs
+  for(const cr of crabs) drawCrab(cr);
+  // cannons
+  for(const cn of cannons) drawCannon(cn);
+  // chest
+  drawChest();
+  // cannonballs
+  for(const b of cballs) drawCannonball(b);
+  // particles (world space)
+  ctx.save(); ctx.translate(-cam.x,-cam.y); drawParticles(); ctx.restore();
+  // players
+  for(const pl of [p1,p2]){
+    if(!pl.alive) continue;
+    const sxx=cam.x, syy=cam.y;
+    // draw relative to camera by shifting
+    ctx.save(); ctx.translate(-cam.x,-cam.y);
+    drawPirate(pl);
+    ctx.restore();
+  }
+  ctx.restore(); // shake
+
+  // water foreground (over world, fixed to screen via cam)
+  drawWater();
+
+  drawHUD();
+}
+
+//---------------------------- Main loop ---------------------------------
+let last=performance.now();
+function frame(now){
+  let dt=(now-last)/1000; last=now;
+  if(dt>0.05) dt=0.05; // clamp big gaps
+
+  if(state==='title'){
+    drawTitle();
+  } else if(state==='play'){
+    if(!paused){
+      Audio.tick(dt);
+      p1.anim+=dt; p2.anim+=dt;
+      updatePlayer(p1,dt); updatePlayer(p2,dt);
+      updateCannons(dt); updateCannonballs(dt);
+      updateCrabs(dt); updateCoins(dt);
+      updateTargets(dt);
+      updateCheckpoints(); updateChest(dt);
+      updateTide(dt);
+      updateParticles(dt);
+      updateCamera(dt);
+    }
+    renderWorld();
+    if(paused){
+      ctx.fillStyle='rgba(10,22,38,0.6)'; ctx.fillRect(0,0,VW,VH);
+      ctx.textAlign='center'; ctx.fillStyle='#ffd24d'; ctx.font='bold 48px Trebuchet MS';
+      ctx.fillText('PAUSED', VW/2, VH/2);
+      ctx.font='14px monospace'; ctx.fillStyle='#ffe9b8';
+      ctx.fillText('Press P to resume', VW/2, VH/2+34);
+    }
+  } else if(state==='win'){
+    renderWorld(); drawEndScreen(true);
+  } else if(state==='over'){
+    renderWorld(); drawEndScreen(false);
+  }
+
+  requestAnimationFrame(frame);
+}
+function updateTargets(dt){ for(const t of targets){ t.t+=dt; if(t.hitFlash>0) t.hitFlash-=dt; } }
+
+requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>

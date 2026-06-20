@@ -1,0 +1,1367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DINO VALLEY</title>
+<style>
+  html,body{margin:0;height:100%;background:#0c0a16;overflow:hidden;font-family:'Trebuchet MS',Verdana,sans-serif;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;}
+  canvas{image-rendering:pixelated;image-rendering:crisp-edges;max-width:100%;max-height:100%;background:#1a1430;
+    box-shadow:0 0 60px rgba(255,120,40,0.25);}
+  #hint{position:fixed;bottom:6px;left:0;right:0;text-align:center;color:#caa;font-size:12px;opacity:0.6;pointer-events:none;}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="540"></canvas></div>
+<div id="hint">M: mute &nbsp;•&nbsp; P: pause &nbsp;•&nbsp; R: restart</div>
+<script>
+(function(){
+"use strict";
+
+// ----------------------------------------------------------------------------
+//  DINO VALLEY  —  2-player co-op prehistoric adventure with mountable dinos
+// ----------------------------------------------------------------------------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const VW = 960, VH = 540;
+ctx.imageSmoothingEnabled = false;
+
+// ---------- input ----------
+const keys = {};
+const PREVENT = new Set(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' ','Space','ShiftRight']);
+addEventListener('keydown', e=>{
+  const k = e.key;
+  if(!keys[k]) keys[k+'_p']=true;      // press edge
+  keys[k]=true;
+  // also track code for shift side
+  if(e.code==='ShiftRight'){ if(!keys['ShiftRight']) keys['ShiftRight_p']=true; keys['ShiftRight']=true; }
+  if(PREVENT.has(k)||PREVENT.has(e.code)) e.preventDefault();
+  handleGlobalKeys(k);
+});
+addEventListener('keyup', e=>{
+  keys[e.key]=false;
+  if(e.code==='ShiftRight') keys['ShiftRight']=false;
+});
+function consume(k){ const v=keys[k+'_p']; keys[k+'_p']=false; return v; }
+function clearEdges(){ for(const k in keys){ if(k.endsWith('_p')) keys[k]=false; } }
+
+// ---------- audio (procedural WebAudio) ----------
+const Audio = (function(){
+  let actx=null, master=null, muted=false, started=false;
+  function ensure(){
+    if(actx) return;
+    try{
+      actx = new (window.AudioContext||window.webkitAudioContext)();
+      master = actx.createGain(); master.gain.value=0.5; master.connect(actx.destination);
+    }catch(e){ actx=null; }
+  }
+  function now(){ return actx?actx.currentTime:0; }
+  function tone(freq,dur,type,vol,slideTo,delay){
+    if(!actx||muted) return;
+    delay=delay||0;
+    const t=now()+delay;
+    const o=actx.createOscillator(), g=actx.createGain();
+    o.type=type||'square'; o.frequency.setValueAtTime(freq,t);
+    if(slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20,slideTo),t+dur);
+    g.gain.setValueAtTime(0.0001,t);
+    g.gain.exponentialRampToValueAtTime(vol||0.2,t+0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+    o.connect(g); g.connect(master); o.start(t); o.stop(t+dur+0.02);
+  }
+  function noise(dur,vol,filterFreq){
+    if(!actx||muted) return;
+    const t=now();
+    const len=Math.floor(actx.sampleRate*dur);
+    const buf=actx.createBuffer(1,len,actx.sampleRate);
+    const d=buf.getChannelData(0);
+    for(let i=0;i<len;i++) d[i]=(Math.random()*2-1)*(1-i/len);
+    const src=actx.createBufferSource(); src.buffer=buf;
+    const f=actx.createBiquadFilter(); f.type='lowpass'; f.frequency.value=filterFreq||1200;
+    const g=actx.createGain(); g.gain.value=vol||0.2;
+    src.connect(f); f.connect(g); g.connect(master); src.start(t);
+  }
+  const SFX={
+    jump(){ tone(360,0.18,'square',0.18,620); },
+    dbljump(){ tone(440,0.2,'square',0.2,820); tone(660,0.15,'triangle',0.12,1000,0.04); },
+    mount(){ tone(280,0.12,'triangle',0.2,520); tone(420,0.14,'square',0.16,700,0.06); },
+    dismount(){ tone(420,0.1,'square',0.14,300); },
+    step(){ tone(90,0.07,'sine',0.12,60); noise(0.05,0.06,400); },
+    stomp(){ noise(0.18,0.4,800); tone(110,0.22,'sawtooth',0.3,40); },
+    dash(){ noise(0.16,0.18,2600); tone(700,0.12,'sawtooth',0.16,1400); },
+    glide(){ tone(900,0.05,'sine',0.05,1200); },
+    fruit(){ tone(700,0.09,'square',0.16,1100); tone(1050,0.11,'square',0.14,1500,0.06); },
+    egg(){ tone(520,0.1,'triangle',0.18,780); tone(880,0.12,'triangle',0.16,1300,0.07); tone(1320,0.1,'sine',0.1,1600,0.14); },
+    foe(){ noise(0.2,0.25,1600); tone(220,0.18,'sawtooth',0.2,80); },
+    hurt(){ tone(300,0.3,'sawtooth',0.28,90); noise(0.2,0.2,500); },
+    roar(){ tone(140,0.5,'sawtooth',0.3,60); tone(90,0.5,'square',0.2,50,0.04); },
+    win(){ [523,659,784,1047].forEach((f,i)=>tone(f,0.3,'square',0.22,f*1.4,i*0.13)); },
+    over(){ [400,330,260,180].forEach((f,i)=>tone(f,0.3,'sawtooth',0.22,f*0.6,i*0.14)); },
+    check(){ tone(660,0.12,'sine',0.18,990); tone(990,0.14,'sine',0.14,1320,0.08); }
+  };
+  // tribal drum loop
+  let loopTimer=0;
+  const pattern=[1,0,0,1, 0,1,0,0, 1,0,0,1, 0,1,1,0];
+  let step=0;
+  function drumTick(dt){
+    if(!actx||muted||!started) return;
+    loopTimer-=dt;
+    if(loopTimer<=0){
+      loopTimer=0.18;
+      const hit=pattern[step%pattern.length];
+      if(hit){ // low drum
+        tone(70+(step%4===0?20:0),0.16,'sine',0.22,45);
+        if(step%4===0) noise(0.08,0.08,300);
+      }
+      if(step%8===4){ tone(180,0.1,'triangle',0.08,120); } // accent
+      step++;
+    }
+  }
+  return {
+    init(){ ensure(); if(actx&&actx.state==='suspended') actx.resume(); started=true; },
+    sfx:SFX, drumTick,
+    toggleMute(){ muted=!muted; if(master) master.gain.value=muted?0:0.5; return muted; },
+    isMuted(){ return muted; }
+  };
+})();
+
+// ---------- helpers ----------
+const clamp=(v,a,b)=>v<a?a:v>b?b:v;
+const lerp=(a,b,t)=>a+(b-a)*t;
+const rand=(a,b)=>a+Math.random()*(b-a);
+function aabb(a,b){ return a.x<b.x+b.w&&a.x+a.w>b.x&&a.y<b.y+b.h&&a.y+a.h>b.y; }
+
+// ---------- particles ----------
+const particles=[];
+function spawnParticle(x,y,vx,vy,life,color,size,grav){
+  particles.push({x,y,vx,vy,life,max:life,color,size:size||3,grav:grav==null?420:grav});
+}
+function burst(x,y,n,color,spd,sizeMin,sizeMax){
+  for(let i=0;i<n;i++){
+    const a=rand(0,Math.PI*2), s=rand(spd*0.3,spd);
+    spawnParticle(x,y,Math.cos(a)*s,Math.sin(a)*s-rand(0,60),rand(0.3,0.7),color,rand(sizeMin||2,sizeMax||5),300);
+  }
+}
+function updateParticles(dt){
+  for(let i=particles.length-1;i>=0;i--){
+    const p=particles[i];
+    p.life-=dt;
+    if(p.life<=0){ particles.splice(i,1); continue; }
+    p.vy+=p.grav*dt; p.x+=p.vx*dt; p.y+=p.vy*dt;
+  }
+}
+function drawParticles(){
+  for(const p of particles){
+    ctx.globalAlpha=clamp(p.life/p.max,0,1);
+    ctx.fillStyle=p.color;
+    const s=p.size*(0.4+0.6*p.life/p.max);
+    ctx.fillRect(p.x-s/2,p.y-s/2,s,s);
+  }
+  ctx.globalAlpha=1;
+}
+
+// ---------- camera ----------
+const cam={x:0,y:0,shake:0};
+function addShake(a){ cam.shake=Math.min(18,cam.shake+a); }
+
+// ============================================================================
+//  SPRITE DRAWING — heroes & dinos, hand-drawn via fillRect pixel grids
+// ============================================================================
+// pixel art helper: draw a grid of chars mapped to colors, with flip & scale
+function px(grid,map,ox,oy,scale,flip){
+  scale=scale||1;
+  const h=grid.length;
+  for(let r=0;r<h;r++){
+    const row=grid[r];
+    for(let c=0;c<row.length;c++){
+      const ch=row[c];
+      if(ch===' '||ch==='.') continue;
+      const col=map[ch];
+      if(!col) continue;
+      const cx = flip ? (row.length-1-c) : c;
+      ctx.fillStyle=col;
+      ctx.fillRect(Math.floor(ox+cx*scale),Math.floor(oy+r*scale),Math.ceil(scale),Math.ceil(scale));
+    }
+  }
+}
+
+// Hero color sets
+const HERO_COL={
+  p1:{ f:'#ff9d3c', fd:'#e07a1c', s:'#ffd2a0', h:'#5a3210', e:'#1a1020', cl:'#7a4a22', cld:'#5e3617', w:'#ffffff', b:'#3a2410' },
+  p2:{ f:'#7ed957', fd:'#4faa33', s:'#d7f5b8', h:'#2f6018', e:'#101a10', cl:'#3f6a2a', cld:'#2c4b1c', w:'#ffffff', b:'#22381a' }
+};
+
+// Build hero pixel frames procedurally so both heroes share a body plan but differ in palette.
+// We use a 12x14 grid. Legend: H hair, S skin/face, E eye, F fur body, D fur dark, C cloth, K cloth dark, W white(tooth/eye)
+function heroFrame(map,pose,frameTime){
+  // returns a grid (array of strings) per pose
+  // base body
+  // We hand-author a few poses.
+  const G={
+    idle:[
+      "    HHHH    ",
+      "   HSSSSH   ",
+      "   SEWWES   ",
+      "   SSSSSS   ",
+      "   .SSSS.   ",
+      "   FFFFFF   ",
+      "  FFFFFFFF  ",
+      "  FDFFFFDF  ",
+      "  FFFFFFFF  ",
+      "  CCFFFFCC  ",
+      "   FF  FF   ",
+      "   FF  FF   ",
+      "   KK  KK   ",
+      "  KKK  KKK  "
+    ],
+    run1:[
+      "    HHHH    ",
+      "   HSSSSH   ",
+      "   SEWWES   ",
+      "   SSSSSS   ",
+      "    SSSS    ",
+      "   FFFFFF.  ",
+      "  FFFFFFFF  ",
+      "  FDFFFFDF  ",
+      "  FFFFFFFF  ",
+      " CCFFFFCC   ",
+      "  FF  FF    ",
+      " FF    FF   ",
+      "KK      KK  ",
+      "KK       K  "
+    ],
+    run2:[
+      "    HHHH    ",
+      "   HSSSSH   ",
+      "   SEWWES   ",
+      "   SSSSSS   ",
+      "    SSSS    ",
+      "  .FFFFFF   ",
+      "  FFFFFFFF  ",
+      "  FDFFFFDF  ",
+      "  FFFFFFFF  ",
+      "   CCFFFFCC ",
+      "    FF  FF  ",
+      "   FF    FF ",
+      "  KK      KK",
+      "  K       KK"
+    ],
+    run3:[
+      "    HHHH    ",
+      "   HSSSSH   ",
+      "   SEWWES   ",
+      "   SSSSSS   ",
+      "    SSSS    ",
+      "   FFFFFF   ",
+      "  FFFFFFFF  ",
+      "  FDFFFFDF  ",
+      "  FFFFFFFF  ",
+      "  CCFFFFCC  ",
+      "   FFFF     ",
+      "   FF FF    ",
+      "   KK  KK   ",
+      "  KKK   KK  "
+    ],
+    jump:[
+      "    HHHH    ",
+      "   HSSSSH   ",
+      "   SEWWES   ",
+      "   SSSSSS   ",
+      "  F SSSS F  ",
+      "  FFFFFFFF  ",
+      " FFFFFFFFFF ",
+      " FDFFFFFFDF ",
+      "  FFFFFFFF  ",
+      "  CCFFFFCC  ",
+      "  FF    FF  ",
+      " FF      FF ",
+      " KK      KK ",
+      " K        K "
+    ],
+    fall:[
+      "    HHHH    ",
+      "   HSSSSH   ",
+      "   SEWWES   ",
+      "   SSSSSS   ",
+      "   FSSSSF   ",
+      "  FFFFFFFF  ",
+      "  FFFFFFFF  ",
+      "  FDFFFFDF  ",
+      "  FFFFFFFF  ",
+      "  CCFFFFCC  ",
+      "   FF  FF   ",
+      "    FFFF    ",
+      "   KK  KK   ",
+      "   K    K   "
+    ],
+    ride:[
+      "    HHHH    ",
+      "   HSSSSH   ",
+      "   SEWWES   ",
+      "   SSSSSS   ",
+      "    SSSS    ",
+      "   FFFFFF   ",
+      "  FFFFFFFF  ",
+      "  FDFFFFDF  ",
+      "  FFFFFFFF  ",
+      "  CCFFFFCC  ",
+      "  FF    FF  ",
+      "  F      F  ",
+      "  KK    KK  ",
+      "  K      K  "
+    ]
+  };
+  let key=pose;
+  if(pose==='run'){
+    const ph=Math.floor(frameTime*12)%4;
+    key=['run1','run2','run1','run3'][ph]; // 4 unique-ish reads of run cycle
+    // map to a 6-frame feel via sub-phases
+    const six=Math.floor(frameTime*12)%6;
+    key=['run1','run2','run3','run1','run2','run3'][six];
+  }
+  return G[key]||G.idle;
+}
+
+function drawHero(p){
+  const map={H:p.col.h,S:p.col.s,E:p.col.e,W:p.col.w,F:p.col.f,D:p.col.fd,C:p.col.cl,K:p.col.cld};
+  let pose='idle';
+  if(p.riding){ pose='ride'; }
+  else if(!p.onGround){ pose=p.vy<0?'jump':'fall'; }
+  else if(Math.abs(p.vx)>20){ pose='run'; }
+  const grid=heroFrame(map,pose,p.animT);
+  const scale=3;
+  // squash & stretch
+  const sx=p.squashX||1, sy=p.squashY||1;
+  const w=12*scale, h=14*scale;
+  ctx.save();
+  const cx=p.x+p.w/2 - cam.x, by=p.y+p.h - cam.y;
+  ctx.translate(cx,by);
+  ctx.scale(sx,sy);
+  px(grid,map,-w/2,-h, scale, p.facing<0);
+  ctx.restore();
+}
+
+// ---- DINO sprites ----
+// Sauropod (green, big, double-jump + stomp + lava-rock walk). 20x14 grid.
+function sauropodGrid(frameTime,moving){
+  const ph = moving?(Math.floor(frameTime*8)%2):0;
+  const legA = ph===0 ? ["  GG    GG  ","  GG    GG  "] : ["   GG  GG   "," GG      GG "];
+  return [
+    "             GGGG   ",
+    "            GBBBG   ",
+    "            GBEWG   ",
+    "      GGG   GGGG    ",
+    "    GGGGGGGGGG      ",
+    "  GGGGGGGGGGGGGG    ",
+    " GGdGGGGGGGGGGGGG   ",
+    "GGGGGGGGGGGGGGGGGG  ",
+    "GGGGGGGGGGGGGGGGGGGG",
+    " GGGGGGGGGGGGGGGGGG ",
+    "  GGGGGGGGGGGGGGGG  ",
+    "   "+ (ph===0?"GG    GG":" GG  GG ") +"      ",
+    "   "+ (ph===0?"GG    GG":"  GGGG  ") +"      ",
+    "   "+ (ph===0?"gg    gg":" gg  gg ") +"      "
+  ];
+}
+function drawSauropod(d){
+  const map={G:'#5db84a',d:'#3c8a2f',B:'#2f6020',E:'#0a0a0a',W:'#ffffff',g:'#2c4b1c'};
+  const grid=sauropodGrid(d.animT, Math.abs(d.vx)>10);
+  const scale=4;
+  ctx.save();
+  ctx.translate(d.x+d.w/2-cam.x, d.y+d.h-cam.y);
+  ctx.scale(d.squashX||1,d.squashY||1);
+  px(grid,map,-grid[0].length*scale/2, -grid.length*scale, scale, d.facing<0);
+  ctx.restore();
+}
+// Raptor (red, fast dash + glide). 16x12 grid.
+function raptorGrid(frameTime,moving){
+  const ph=moving?(Math.floor(frameTime*14)%2):0;
+  return [
+    "            RRRR",
+    "          RRRRRW",
+    "          RRREW.",
+    "    RRRRRRRRRR   ",
+    "  RRRRRRRRRRR    ",
+    " RoRRRRRRRR      ",
+    "RRRRRRRRRRR  rr  ",
+    " RRRRRRRRRR rrr  ",
+    "  RR RR RR rr    ",
+    " "+(ph===0?"RR   RR ":"  RRRR  ")+"       ",
+    " "+(ph===0?"RR   RR ":" RR  RR ")+"       ",
+    " "+(ph===0?"yy   yy ":"yy    yy")+"       "
+  ];
+}
+function drawRaptor(d){
+  const map={R:'#e0432f',o:'#ff8a3c',W:'#ffffff',E:'#0a0a0a',r:'#b02818',y:'#caa',};
+  map.y='#5a3a18';
+  const grid=raptorGrid(d.animT,Math.abs(d.vx)>10);
+  const scale=4;
+  ctx.save();
+  ctx.translate(d.x+d.w/2-cam.x,d.y+d.h-cam.y);
+  ctx.scale(d.squashX||1,d.squashY||1);
+  px(grid,map,-grid[0].length*scale/2,-grid.length*scale,scale,d.facing<0);
+  ctx.restore();
+}
+
+// ---- enemies ----
+function drawBug(e){
+  const map={B:'#6a3aa0',D:'#3f1f66',E:'#ffd23c',L:'#2a0f44'};
+  const ph=Math.floor(e.animT*16)%2;
+  const grid=[
+    "  EE  EE  ",
+    " BBBBBBBB ",
+    "BBDBBBBDBB",
+    "BBBBBBBBBB",
+    " BBBBBBBB ",
+    (ph?" L L  L L ":"L  L  L  L")
+  ];
+  const scale=4;
+  ctx.save(); ctx.translate(e.x+e.w/2-cam.x,e.y+e.h-cam.y);
+  px(grid,map,-grid[0].length*scale/2,-grid.length*scale,scale,e.facing<0);
+  ctx.restore();
+}
+function drawPtero(e){
+  const flap=Math.sin(e.animT*10);
+  const up = flap>0;
+  const map={P:'#d36aa0',D:'#a03f70',W:'#ffe',E:'#0a0a0a',B:'#7a2850'};
+  const grid = up ? [
+    "WWW        WWW",
+    " WWPPPPPPPPWW ",
+    "   PPEPPPPP   ",
+    "   BPPPPPP    ",
+    "    PP PP     "
+  ] : [
+    "   PPPPPPPP   ",
+    "WWWPPEPPPPPWWW",
+    "WW BPPPPPP WW ",
+    "    PPPPPP    ",
+    "    PP PP     "
+  ];
+  const scale=4;
+  ctx.save(); ctx.translate(e.x+e.w/2-cam.x,e.y+e.h/2-cam.y);
+  px(grid,map,-grid[0].length*scale/2,-grid.length*scale/2,scale,e.facing<0);
+  ctx.restore();
+}
+
+// ---- collectibles ----
+function drawEgg(c){
+  if(c.got) return;
+  const bob=Math.sin(c.animT*3)*4;
+  const x=c.x-cam.x, y=c.y-cam.y+bob;
+  const map={W:'#fff7e6',S:'#ffd6a0',D:'#e0a060',d:'#c07840'};
+  const grid=[
+    " WWWW ",
+    "WWWWWW",
+    "WSWWSW",
+    "WWSSWW",
+    "DWWWWD",
+    "dDDDDd",
+    " dddd "
+  ];
+  px(grid,map,x-grid[0].length*2,y-grid.length*2,4,false);
+}
+function drawFruit(c){
+  if(c.got) return;
+  const bob=Math.sin(c.animT*4+c.x)*3;
+  const x=c.x-cam.x, y=c.y-cam.y+bob;
+  const map={R:'#ff5d4f',D:'#d6342a',G:'#4faa33',H:'#ffd2a0'};
+  const grid=[
+    "  G ",
+    " GG ",
+    "RRRR",
+    "RRRD",
+    "RDDR",
+    " RR "
+  ];
+  px(grid,map,x-grid[0].length*2,y-grid.length*2,4,false);
+  // sparkle
+  if(Math.random()<0.06) spawnParticle(c.x,c.y-10,rand(-10,10),rand(-30,-10),0.4,'#fff',2,80);
+}
+
+// ============================================================================
+//  WORLD / LEVEL
+// ============================================================================
+const TILE=48;
+let platforms=[], lavas=[], collectibles=[], enemies=[], dinos=[], rockTraps=[], checkpoints=[];
+let exitGate=null;
+let levelW=0, levelH=VH;
+let lives=5, eggsCollected=0, eggsTotal=0;
+let state='START'; // START, PLAYING, WIN, OVER
+let muted=false, paused=false;
+let winT=0;
+
+function P(x,y,w,h,type){ return {x,y,w,h,type:type||'rock'}; }
+
+function buildLevel(){
+  platforms=[]; lavas=[]; collectibles=[]; enemies=[]; dinos=[]; rockTraps=[]; checkpoints=[];
+  const G=VH-TILE; // ground top y when one tile high from bottom... we use absolute
+  const groundY=VH-60;
+
+  // ----- ground segments (with gaps & lava) -----
+  // segment 1: start ground
+  platforms.push(P(-100,groundY,820,200,'rock'));
+  // lava lake 1 (needs sauropod lava-walk OR raptor glide)
+  lavas.push({x:720,y:groundY+8,w:280,h:200});
+  platforms.push(P(1000,groundY,520,200,'rock'));
+  // pit gap (needs raptor dash or sauropod double jump)
+  platforms.push(P(1640,groundY,420,200,'rock'));
+  // big lava lake 2
+  lavas.push({x:2060,y:groundY+8,w:360,h:200});
+  platforms.push(P(2420,groundY,640,200,'rock'));
+  // ascending ledges to high exit (needs sauropod double-jump)
+  platforms.push(P(3140,groundY-120,180,40,'rock'));
+  platforms.push(P(3420,groundY-240,180,40,'rock'));
+  platforms.push(P(3700,groundY-360,180,40,'rock'));
+  platforms.push(P(3980,groundY-360,520,300,'rock')); // exit plateau
+  levelW=4500; levelH=VH;
+
+  // floating platforms / ferns ledges
+  platforms.push(P(1180,groundY-160,160,30,'rock'));
+  platforms.push(P(1420,groundY-280,140,30,'rock'));
+  platforms.push(P(2560,groundY-150,160,30,'rock'));
+
+  // ----- lava-rock islands (only solid while sauropod ability active) -----
+  // mid of lava lake 2, stepping stones that ALSO act normal but reinforce theme
+  platforms.push(P(2180,groundY+4,90,40,'lavarock'));
+  platforms.push(P(2320,groundY+4,90,40,'lavarock'));
+
+  // ----- checkpoints -----
+  checkpoints.push({x:1040,y:groundY-90,w:30,h:90,active:false});
+  checkpoints.push({x:2460,y:groundY-90,w:30,h:90,active:false});
+  checkpoints.push({x:3160,y:groundY-210,w:30,h:90,active:false});
+
+  // ----- dinos -----
+  dinos.push(makeDino('sauropod',360,groundY-112));
+  dinos.push(makeDino('raptor',1080,groundY-80));
+  // a second sauropod near the climb for the high section
+  dinos.push(makeDino('sauropod',2520,groundY-112));
+  dinos.push(makeDino('raptor',2620,groundY-86));
+
+  // ----- enemies -----
+  enemies.push(makeBug(1100,groundY-32,1000,1500));
+  enemies.push(makeBug(2700,groundY-32,2440,3050));
+  enemies.push(makePtero(1500,groundY-220,1300,1750));
+  enemies.push(makePtero(3300,groundY-340,3120,3520));
+  enemies.push(makeBug(3460,groundY-272,3420,3600));
+
+  // ----- falling rock traps -----
+  rockTraps.push({x:1690,y:groundY-360,w:42,h:42,fallen:false,vy:0,armed:true,trigger:1660,reset:0});
+  rockTraps.push({x:2880,y:groundY-360,w:42,h:42,fallen:false,vy:0,armed:true,trigger:2850,reset:0});
+
+  // ----- collectibles -----
+  const eggSpots=[
+    [200,groundY-40],[540,groundY-40],[1200,groundY-200],[1440,groundY-320],
+    [1800,groundY-40],[2600,groundY-190],[3180,groundY-160],[3460,groundY-280],
+    [4100,groundY-100],[4300,groundY-100]
+  ];
+  for(const[x,y]of eggSpots) collectibles.push({x,y,w:24,h:30,type:'egg',got:false,animT:Math.random()*3});
+  const fruitSpots=[
+    [320,groundY-40],[420,groundY-40],[1060,groundY-40],[1240,groundY-200],
+    [1900,groundY-40],[2480,groundY-40],[2680,groundY-40],[3500,groundY-280],
+    [4150,groundY-100],[4250,groundY-100],[3220,groundY-160]
+  ];
+  for(const[x,y]of fruitSpots) collectibles.push({x,y,w:20,h:24,type:'fruit',got:false,animT:Math.random()*3});
+  eggsTotal=collectibles.filter(c=>c.type==='egg').length;
+
+  // ----- exit gate -----
+  exitGate={x:4350,y:groundY-360-130,w:80,h:130};
+
+  // spawn point
+  spawnPoint={x:120,y:groundY-90};
+}
+
+let spawnPoint={x:120,y:VH-150};
+
+function makeDino(kind,x,y){
+  const base={
+    kind,x,y,vx:0,vy:0,facing:1,onGround:false,animT:Math.random()*2,
+    rider:null,squashX:1,squashY:1,homeX:x,wander:1,abilityT:0,charge:0
+  };
+  if(kind==='sauropod'){ base.w=72; base.h=84; base.label='SAUROPOD'; }
+  else { base.w=58; base.h=46; base.label='RAPTOR'; }
+  return base;
+}
+function makeBug(x,y,lo,hi){ return {kind:'bug',x,y,w:40,h:24,vx:50,facing:1,lo,hi,animT:0,dead:false,alive:true}; }
+function makePtero(x,y,lo,hi){ return {kind:'ptero',x,y,w:56,h:24,vx:80,facing:1,lo,hi,baseY:y,animT:0,dead:false,alive:true}; }
+
+// ============================================================================
+//  PLAYERS
+// ============================================================================
+function makePlayer(id){
+  return {
+    id, col:HERO_COL[id], x:spawnPoint.x+(id==='p1'?0:40), y:spawnPoint.y,
+    w:30, h:42, vx:0, vy:0, facing:1, onGround:false, coyote:0, jumpBuf:0,
+    jumpsLeft:1, jumpHeld:false, animT:0, riding:null, squashX:1, squashY:1,
+    invuln:0, abilityCooldown:0, gliding:false
+  };
+}
+let p1,p2;
+function resetPlayers(){ p1=makePlayer('p1'); p2=makePlayer('p2'); }
+
+// control map
+const CTRL={
+  p1:{ left:'a', right:'d', jump:'w', mount:'s', act:'e' },
+  p2:{ left:'ArrowLeft', right:'ArrowRight', jump:'ArrowUp', mount:'ArrowDown', act:'ShiftRight' }
+};
+
+// ============================================================================
+//  PHYSICS / UPDATE
+// ============================================================================
+const GRAV=2000, MOVE=2400, MAXSPD=240, FRICTION=1900, JUMP=640;
+
+function moveAxisX(ent,dt){
+  ent.x+=ent.vx*dt;
+  for(const pl of platforms){
+    if(pl.type==='lavarock' && !lavaRockActive) continue;
+    if(aabb(ent,pl)){
+      if(ent.vx>0){ ent.x=pl.x-ent.w; }
+      else if(ent.vx<0){ ent.x=pl.x+pl.w; }
+      ent.vx=0;
+    }
+  }
+}
+function moveAxisY(ent,dt){
+  ent.y+=ent.vy*dt;
+  ent.onGround=false;
+  for(const pl of platforms){
+    if(pl.type==='lavarock' && !lavaRockActive) continue;
+    if(aabb(ent,pl)){
+      if(ent.vy>0){ ent.y=pl.y-ent.h; ent.vy=0; ent.onGround=true; }
+      else if(ent.vy<0){ ent.y=pl.y+pl.h; ent.vy=0; }
+    }
+  }
+}
+
+let lavaRockActive=false; // true while ANY sauropod ability/rider grants lava-walk -> handled per-frame
+
+function updatePlayer(p,c,dt){
+  if(p.invuln>0) p.invuln-=dt;
+  if(p.abilityCooldown>0) p.abilityCooldown-=dt;
+  p.animT+=dt;
+
+  if(p.riding){
+    updateRider(p,c,dt);
+    return;
+  }
+
+  // horizontal
+  let ax=0;
+  if(keys[c.left]) ax-=1;
+  if(keys[c.right]) ax+=1;
+  if(ax!==0){ p.facing=ax; p.vx+=ax*MOVE*dt; }
+  else {
+    const f=FRICTION*dt;
+    if(p.vx>0) p.vx=Math.max(0,p.vx-f); else p.vx=Math.min(0,p.vx+f);
+  }
+  p.vx=clamp(p.vx,-MAXSPD,MAXSPD);
+
+  // coyote + buffer
+  if(p.onGround){ p.coyote=0.1; p.jumpsLeft=1; }
+  else p.coyote-=dt;
+  if(consume(c.jump)) p.jumpBuf=0.12; else p.jumpBuf-=dt;
+
+  if(p.jumpBuf>0 && p.coyote>0){
+    p.vy=-JUMP; p.onGround=false; p.coyote=0; p.jumpBuf=0; p.jumpHeld=true;
+    p.squashX=0.7; p.squashY=1.3; Audio.sfx.jump();
+    burst(p.x+p.w/2,p.y+p.h,6,'#caa089',120,2,4);
+  }
+  // variable jump
+  if(!keys[c.jump] && p.vy<0 && p.jumpHeld){ p.vy*=0.55; p.jumpHeld=false; }
+  if(keys[c.jump]===false) p.jumpHeld=false;
+
+  // gravity
+  p.vy+=GRAV*dt; p.vy=Math.min(p.vy,1100);
+
+  moveAxisX(p,dt);
+  moveAxisY(p,dt);
+
+  // squash recover
+  p.squashX=lerp(p.squashX,1,dt*12); p.squashY=lerp(p.squashY,1,dt*12);
+  if(p.onGround && p.vy===0){ /* landed */ }
+
+  // mount attempt
+  if(consume(c.mount)){
+    let best=null,bd=70;
+    for(const d of dinos){
+      if(d.rider) continue;
+      const dx=Math.abs((d.x+d.w/2)-(p.x+p.w/2));
+      const dy=Math.abs((d.y+d.h/2)-(p.y+p.h/2));
+      if(dx<bd && dy<90){ best=d; bd=dx; }
+    }
+    if(best){ mount(p,best); }
+  }
+
+  // foot puff while running
+  if(p.onGround && Math.abs(p.vx)>120 && Math.random()<0.25)
+    spawnParticle(p.x+p.w/2-p.facing*8,p.y+p.h,-p.facing*30,-20,0.3,'#b89878',3,200);
+
+  checkHazards(p);
+  collect(p);
+}
+
+function mount(p,d){
+  p.riding=d; d.rider=p; p.vx=0; p.vy=0;
+  d.facing=p.facing;
+  Audio.sfx.mount();
+  burst(d.x+d.w/2,d.y+d.h/2,12,'#fff2c0',160,3,6);
+  addShake(3);
+}
+function dismount(p){
+  const d=p.riding;
+  d.rider=null; p.riding=null;
+  p.x=d.x+d.w/2-p.w/2; p.y=d.y-p.h-4; p.vy=-260; p.vx=d.vx*0.5;
+  p.abilityCooldown=0; p.gliding=false;
+  Audio.sfx.dismount();
+}
+
+function updateRider(p,c,dt){
+  const d=p.riding;
+  d.animT+=dt;
+  // dismount
+  if(consume(c.mount)){ dismount(p); return; }
+
+  let ax=0;
+  if(keys[c.left]) ax-=1;
+  if(keys[c.right]) ax+=1;
+  const spd = d.kind==='raptor'?360:200;
+  if(ax!==0){ d.facing=ax; p.facing=ax; d.vx+=ax*MOVE*dt*1.1; }
+  else { const f=FRICTION*dt; if(d.vx>0)d.vx=Math.max(0,d.vx-f); else d.vx=Math.min(0,d.vx+f); }
+  d.vx=clamp(d.vx,-spd,spd);
+
+  // jump
+  if(d.onGround){ d.coyote=0.1; d.jumpsLeft = d.kind==='sauropod'?2:1; }
+  else d.coyote=(d.coyote||0)-dt;
+  if(consume(c.jump)) d.jumpBuf=0.12; else d.jumpBuf=(d.jumpBuf||0)-dt;
+
+  const JUMP_D = d.kind==='sauropod'?700:560;
+  if(d.jumpBuf>0 && (d.coyote>0 || d.jumpsLeft>0)){
+    if(d.coyote<=0) d.jumpsLeft--;
+    d.vy=-JUMP_D; d.onGround=false; d.coyote=0; d.jumpBuf=0; d.jumpHeld=true;
+    d.squashX=0.7; d.squashY=1.3;
+    if(d.kind==='sauropod' && d.jumpsLeft===0) Audio.sfx.dbljump(); else Audio.sfx.jump();
+    burst(d.x+d.w/2,d.y+d.h,8,'#caa089',160,3,5);
+  }
+  if(!keys[c.jump] && d.vy<0 && d.jumpHeld){ d.vy*=0.6; d.jumpHeld=false; }
+
+  // ABILITY (act key)
+  if(d.kind==='sauropod'){
+    // stomp: while airborne, press act -> slam down + lava-rock walk grant on land
+    if(consume(c.act) && !d.onGround){
+      d.vy=1100; d.stomping=true;
+    }
+    // lava-walk: sauropod can walk on lavarock; also grant brief lava immunity window when ability active
+    d.lavaWalk=true; // sauropods inherently can step on lavarock tiles
+    if(d.stomping && d.onGround){
+      d.stomping=false; addShake(12); Audio.sfx.stomp();
+      burst(d.x+d.w/2,d.y+d.h,20,'#caa089',260,3,7);
+      // shock kills nearby enemies
+      for(const e of enemies){ if(e.alive && Math.abs((e.x+e.w/2)-(d.x+d.w/2))<160 && Math.abs(e.y-d.y)<120){ killEnemy(e); } }
+    }
+  } else {
+    // raptor: dash + glide
+    if(consume(c.act) && d.abilityCD<=0){
+      d.vx=d.facing*620; d.dashT=0.18; d.abilityCD=0.5; Audio.sfx.dash();
+      burst(d.x-d.facing*20+d.w/2,d.y+d.h/2,12,'#ffd9c0',240,3,6);
+    }
+    d.abilityCD=(d.abilityCD||0)-dt;
+    if(d.dashT>0){ d.dashT-=dt; }
+    // glide: hold jump while falling
+    if(keys[c.jump] && d.vy>0 && !d.onGround){
+      d.vy=Math.min(d.vy,120); d.gliding=true;
+      if(Math.random()<0.4) spawnParticle(d.x+d.w/2,d.y+d.h,rand(-20,20),20,0.3,'#fff',2,60);
+      if(Math.random()<0.1) Audio.sfx.glide();
+    } else d.gliding=false;
+  }
+
+  // gravity
+  const g = (d.kind==='raptor'&&d.gliding)?400:GRAV;
+  d.vy+=g*dt; d.vy=Math.min(d.vy,1200);
+
+  // lava-rock active if a sauropod rider exists & this dino is sauropod -> set global before move
+  lavaRockActive = dinos.some(dd=>dd.kind==='sauropod' && dd.rider);
+
+  // dino step sfx & footstep puffs
+  if(d.onGround && Math.abs(d.vx)>80){
+    d.stepT=(d.stepT||0)-dt;
+    if(d.stepT<=0){ d.stepT=0.22; Audio.sfx.step(); spawnParticle(d.x+d.w/2-d.facing*16,d.y+d.h,-d.facing*40,-30,0.4,'#b89878',4,200); }
+  }
+
+  moveAxisX(d,dt);
+  // dino charge: trample enemies while moving fast
+  if(Math.abs(d.vx)>200){
+    for(const e of enemies){ if(e.alive && aabb(d,e)){ killEnemy(e); Audio.sfx.roar(); addShake(4); } }
+  }
+  moveAxisY(d,dt);
+  d.squashX=lerp(d.squashX,1,dt*10); d.squashY=lerp(d.squashY,1,dt*10);
+
+  // rider sits on dino
+  p.x=d.x+d.w/2-p.w/2;
+  p.y=d.y-p.h+14;
+  p.vx=d.vx; p.vy=d.vy;
+  p.animT+=dt;
+
+  // hazards for the dino+rider
+  checkRiderHazards(p,d);
+  collect(p);
+}
+
+function killEnemy(e){
+  if(!e.alive) return;
+  e.alive=false; e.dead=true;
+  Audio.sfx.foe();
+  burst(e.x+e.w/2,e.y+e.h/2,16,'#8a4ac0',220,3,6);
+  burst(e.x+e.w/2,e.y+e.h/2,8,'#ffd23c',180,2,4);
+}
+
+function checkHazards(p){
+  if(p.invuln>0) return;
+  // lava
+  for(const l of lavas){
+    if(aabb(p,l)){ hurtPlayer(p); return; }
+  }
+  // fall in pit
+  if(p.y>levelH+200){ hurtPlayer(p); return; }
+  // enemies
+  for(const e of enemies){
+    if(!e.alive) continue;
+    if(aabb(p,e)){
+      // stomp from above
+      if(p.vy>120 && (p.y+p.h)-e.y < 26){
+        killEnemy(e); p.vy=-420; addShake(4);
+      } else { hurtPlayer(p); return; }
+    }
+  }
+  // falling rocks
+  for(const r of rockTraps){
+    if(r.fallen && aabb(p,r)){ hurtPlayer(p); return; }
+  }
+  // checkpoint
+  for(const cp of checkpoints){
+    if(!cp.active && aabb(p,cp)){ cp.active=true; spawnPoint={x:cp.x-30,y:cp.y-10}; Audio.sfx.check();
+      checkpoints.forEach(o=>{ if(o!==cp) o.active=false; }); cp.active=true;
+      burst(cp.x,cp.y,14,'#7fe0ff',180,3,6); }
+  }
+  // exit
+  if(exitGate && aabb(p,exitGate)) tryWin();
+}
+function checkRiderHazards(p,d){
+  if(p.invuln>0) return;
+  for(const l of lavas){
+    if(aabb(d,l)){
+      // sauropod survives lava surface ONLY if grounded on lavarock; but riding into liquid lava = hurt unless gliding raptor above
+      if(d.kind==='sauropod' && d.onGround) { /* on lava-rock, fine */ }
+      else { hurtPlayer(p); return; }
+    }
+  }
+  if(d.y>levelH+250){ hurtPlayer(p); return; }
+  for(const e of enemies){
+    if(!e.alive) continue;
+    if(aabb(d,e)){
+      if(d.vy>120 && (d.y+d.h)-e.y<30){ killEnemy(e); d.vy=-460; addShake(5); }
+      else if(Math.abs(d.vx)>180){ killEnemy(e); }
+      else { hurtPlayer(p); return; }
+    }
+  }
+  for(const r of rockTraps){ if(r.fallen && aabb(d,r)){ hurtPlayer(p); return; } }
+  for(const cp of checkpoints){
+    if(!cp.active && aabb(d,cp)){ checkpoints.forEach(o=>o.active=false); cp.active=true; spawnPoint={x:cp.x-30,y:cp.y-10}; Audio.sfx.check(); }
+  }
+  if(exitGate && aabb(d,exitGate)) tryWin();
+}
+
+function hurtPlayer(p){
+  if(p.invuln>0) return;
+  if(p.riding) dismount(p);
+  lives--;
+  Audio.sfx.hurt();
+  addShake(10);
+  burst(p.x+p.w/2,p.y+p.h/2,18,'#ff5050',240,3,7);
+  if(lives<=0){ state='OVER'; Audio.sfx.over(); return; }
+  // respawn both at checkpoint
+  respawnAll();
+}
+function respawnAll(){
+  for(const p of [p1,p2]){
+    if(p.riding) dismount(p);
+    p.x=spawnPoint.x+(p.id==='p2'?40:0); p.y=spawnPoint.y; p.vx=0; p.vy=0; p.invuln=1.4;
+  }
+}
+
+function collect(p){
+  for(const c of collectibles){
+    if(c.got) continue;
+    if(aabb(p,c)){
+      c.got=true;
+      if(c.type==='egg'){ eggsCollected++; Audio.sfx.egg(); burst(c.x,c.y,16,'#ffe6b0',200,3,6); }
+      else { Audio.sfx.fruit(); burst(c.x,c.y,12,'#ff6a5a',180,3,5); }
+    }
+  }
+}
+
+function tryWin(){
+  if(state==='PLAYING'){ state='WIN'; winT=0; Audio.sfx.win(); }
+}
+
+// ---------- enemies & traps update ----------
+function updateEnemies(dt){
+  for(const e of enemies){
+    e.animT+=dt;
+    if(!e.alive){
+      if(e.dead){ e.deadT=(e.deadT||0)+dt; }
+      continue;
+    }
+    if(e.kind==='bug'){
+      e.x+=e.vx*dt;
+      if(e.x<e.lo){ e.x=e.lo; e.vx*=-1; } if(e.x+e.w>e.hi){ e.x=e.hi-e.w; e.vx*=-1; }
+      e.facing=e.vx>0?1:-1;
+    } else { // ptero
+      e.x+=e.vx*dt;
+      if(e.x<e.lo){ e.x=e.lo; e.vx*=-1; } if(e.x+e.w>e.hi){ e.x=e.hi-e.w; e.vx*=-1; }
+      e.facing=e.vx>0?1:-1;
+      e.y=e.baseY+Math.sin(e.animT*2)*30;
+    }
+  }
+}
+function updateTraps(dt){
+  for(const r of rockTraps){
+    if(r.fallen){
+      r.vy+=GRAV*dt; r.y+=r.vy*dt;
+      // land on a platform
+      for(const pl of platforms){ if(aabb(r,pl) && r.vy>0){ r.y=pl.y-r.h; r.vy=0; r.landed=true; addShake(6);
+        burst(r.x+r.w/2,r.y+r.h,12,'#caa089',180,3,6);} }
+      if(r.landed){ r.resetT=(r.resetT||0)+dt; if(r.resetT>2.5){ r.fallen=false; r.landed=false; r.resetT=0; r.y=r.startY; r.vy=0; r.armed=true; } }
+      continue;
+    }
+    if(!r.startY) r.startY=r.y;
+    // trigger if a player passes near horizontally
+    for(const p of [p1,p2]){
+      const px=p.riding?p.riding.x:p.x;
+      if(r.armed && Math.abs(px-r.trigger)<60){ r.fallen=true; r.armed=false; r.vy=0; Audio.sfx.foe(); }
+    }
+  }
+}
+
+// ============================================================================
+//  RENDER — parallax, world, HUD
+// ============================================================================
+let ashLayer=[];
+for(let i=0;i<60;i++) ashLayer.push({x:Math.random()*levelW,y:Math.random()*VH,s:rand(1,3),sp:rand(8,30),dr:rand(-12,12)});
+let smokeT=0;
+
+function drawBackground(dt){
+  // sky gradient
+  const g=ctx.createLinearGradient(0,0,0,VH);
+  g.addColorStop(0,'#3a5a9a'); g.addColorStop(0.45,'#7a86b8'); g.addColorStop(0.7,'#e9a463'); g.addColorStop(1,'#c2622f');
+  ctx.fillStyle=g; ctx.fillRect(0,0,VW,VH);
+
+  // sun
+  ctx.fillStyle='#ffe9b0'; ctx.globalAlpha=0.7;
+  ctx.beginPath(); ctx.arc(VW*0.7,120,46,0,Math.PI*2); ctx.fill(); ctx.globalAlpha=1;
+
+  // --- layer 1: volcano horizon (slow) ---
+  const p1x=-cam.x*0.15;
+  ctx.fillStyle='#5a3a52';
+  for(let base=-200;base<levelW;base+=900){
+    const x=base+p1x;
+    ctx.beginPath();
+    ctx.moveTo(x,VH-120); ctx.lineTo(x+180,VH-300); ctx.lineTo(x+260,VH-220);
+    ctx.lineTo(x+360,VH-360); ctx.lineTo(x+520,VH-160); ctx.lineTo(x+900,VH-120);
+    ctx.closePath(); ctx.fill();
+    // volcano cone
+    ctx.fillStyle='#4a2a42';
+    ctx.beginPath(); ctx.moveTo(x+320,VH-340); ctx.lineTo(x+360,VH-420); ctx.lineTo(x+400,VH-340); ctx.closePath(); ctx.fill();
+    // glow crater
+    ctx.fillStyle='#ff7a30'; ctx.fillRect(x+350,VH-422,20,8);
+    ctx.fillStyle='#5a3a52';
+  }
+  // volcano smoke plumes
+  smokeT+=dt;
+  for(let base=-200;base<levelW;base+=900){
+    const x=base+p1x+360;
+    for(let i=0;i<5;i++){
+      const t=(smokeT*0.3+i*0.7)%1;
+      ctx.globalAlpha=0.18*(1-t);
+      ctx.fillStyle='#bfb0c0';
+      const sy=VH-420-t*160, sx=x+Math.sin(t*6+i)*18;
+      ctx.beginPath(); ctx.arc(sx,sy,8+t*22,0,Math.PI*2); ctx.fill();
+    }
+  }
+  ctx.globalAlpha=1;
+
+  // --- layer 2: distant jungle / ferns (mid) ---
+  const p2x=-cam.x*0.4;
+  ctx.fillStyle='#2f5e3a';
+  for(let base=-300;base<levelW;base+=420){
+    const x=base+p2x;
+    ctx.beginPath(); ctx.moveTo(x,VH-60);
+    ctx.quadraticCurveTo(x+100,VH-260,x+210,VH-60); ctx.closePath(); ctx.fill();
+  }
+  // fern fronds silhouettes
+  ctx.strokeStyle='#244a2e'; ctx.lineWidth=4;
+  for(let base=-300;base<levelW;base+=140){
+    const x=base+p2x+70, baseY=VH-60;
+    ctx.beginPath(); ctx.moveTo(x,baseY);
+    ctx.quadraticCurveTo(x+20,baseY-90,x+5,baseY-150); ctx.stroke();
+  }
+
+  // --- layer 3: foreground rocks (faster) handled with world but add dark mounds ---
+  const p3x=-cam.x*0.7;
+  ctx.fillStyle='#6e4a2e';
+  for(let base=-200;base<levelW;base+=600){
+    const x=base+p3x;
+    ctx.beginPath(); ctx.ellipse(x+120,VH-40,150,60,0,Math.PI,0); ctx.fill();
+  }
+}
+
+function drawAsh(dt){
+  ctx.fillStyle='#d8cfc0';
+  for(const a of ashLayer){
+    a.y+=a.sp*dt; a.x+=a.dr*dt;
+    if(a.y>VH){ a.y=-5; a.x=cam.x*0.5+Math.random()*VW; }
+    const sx=a.x - cam.x*0.5;
+    let dx=((sx%VW)+VW)%VW;
+    ctx.globalAlpha=0.5;
+    ctx.fillRect(dx,a.y,a.s,a.s);
+  }
+  ctx.globalAlpha=1;
+}
+
+function drawPlatform(pl){
+  const x=pl.x-cam.x, y=pl.y-cam.y;
+  if(x>VW||x+pl.w<0) return;
+  if(pl.type==='lavarock'){
+    const active=lavaRockActive;
+    ctx.fillStyle=active?'#5a3a2e':'#3a2620';
+    ctx.fillRect(x,y,pl.w,pl.h);
+    ctx.fillStyle=active?'#ff7a30':'#7a3a20';
+    for(let i=0;i<pl.w;i+=12) ctx.fillRect(x+i,y, 6, 4);
+    ctx.fillStyle='#caa';
+    ctx.font='10px sans-serif'; ctx.textAlign='center';
+    return;
+  }
+  // rock platform
+  ctx.fillStyle='#7a5436'; ctx.fillRect(x,y,pl.w,pl.h);
+  // grass/fern top
+  ctx.fillStyle='#4faa33'; ctx.fillRect(x,y,pl.w,10);
+  ctx.fillStyle='#6cc24a'; for(let i=0;i<pl.w;i+=8) ctx.fillRect(x+i,y-4,4,4);
+  // rock shading
+  ctx.fillStyle='#5e3f28';
+  for(let i=0;i<pl.w;i+=40) ctx.fillRect(x+i+4,y+18,18,8);
+  ctx.fillStyle='#8d6644'; ctx.fillRect(x,y+10,pl.w,3);
+}
+
+function drawLava(l,dt){
+  const x=l.x-cam.x, y=l.y-cam.y;
+  if(x>VW||x+l.w<0) return;
+  const g=ctx.createLinearGradient(0,y,0,y+l.h);
+  g.addColorStop(0,'#ffcf3c'); g.addColorStop(0.2,'#ff7a1c'); g.addColorStop(0.6,'#d63a10'); g.addColorStop(1,'#7a1808');
+  ctx.fillStyle=g; ctx.fillRect(x,y,l.w,l.h);
+  // bubbling surface
+  ctx.fillStyle='#ffe27a';
+  for(let i=0;i<l.w;i+=18){
+    const wob=Math.sin(smokeT*4+i*0.3)*4;
+    ctx.fillRect(x+i,y+wob,12,5);
+  }
+  // ember pops
+  if(Math.random()<0.4){
+    const ex=l.x+rand(0,l.w);
+    spawnParticle(ex,l.y,rand(-30,30),rand(-200,-90),rand(0.5,1.0),'#ff9a3c',rand(2,5),300);
+  }
+}
+
+function drawCheckpoint(cp){
+  const x=cp.x-cam.x, y=cp.y-cam.y;
+  if(x>VW||x+cp.w<0) return;
+  ctx.fillStyle='#6e4a2e'; ctx.fillRect(x+10,y,8,cp.h); // post
+  ctx.fillStyle=cp.active?'#7fe0ff':'#888';
+  ctx.beginPath(); ctx.moveTo(x+18,y+6); ctx.lineTo(x+44,y+16); ctx.lineTo(x+18,y+26); ctx.closePath(); ctx.fill();
+}
+function drawExit(g){
+  const x=g.x-cam.x, y=g.y-cam.y;
+  // stone arch / valley gate
+  ctx.fillStyle='#8a6a4a'; ctx.fillRect(x-10,y,18,g.h); ctx.fillRect(x+g.w-8,y,18,g.h);
+  ctx.fillRect(x-10,y-14,g.w+18,18);
+  ctx.fillStyle='#caa078';
+  ctx.fillRect(x-6,y+6,10,g.h-6); ctx.fillRect(x+g.w-6,y+6,10,g.h-6);
+  // glowing valley beyond
+  const gr=ctx.createLinearGradient(0,y,0,y+g.h);
+  gr.addColorStop(0,'#bff0a0'); gr.addColorStop(1,'#4faa33');
+  ctx.fillStyle=gr; ctx.fillRect(x+6,y+2,g.w-12,g.h-2);
+  ctx.fillStyle='#ffe9b0'; ctx.globalAlpha=0.5+Math.sin(smokeT*3)*0.2;
+  ctx.fillRect(x+6,y+2,g.w-12,g.h-2); ctx.globalAlpha=1;
+  ctx.fillStyle='#3a2410'; ctx.font='bold 14px sans-serif'; ctx.textAlign='center';
+  ctx.fillText('EXIT',x+g.w/2,y-2);
+}
+
+function drawDino(d){
+  if(d.kind==='sauropod') drawSauropod(d); else drawRaptor(d);
+  // available-to-mount indicator
+  if(!d.rider){
+    const near=[p1,p2].some(p=>!p.riding && Math.abs((d.x+d.w/2)-(p.x+p.w/2))<70 && Math.abs((d.y)-(p.y))<90);
+    if(near){
+      ctx.fillStyle='#fff7c0'; ctx.font='bold 16px sans-serif'; ctx.textAlign='center';
+      const bob=Math.sin(smokeT*6)*3;
+      ctx.fillText('▼',d.x+d.w/2-cam.x,d.y-cam.y-10+bob);
+    }
+  }
+}
+
+function drawEnemy(e){
+  if(!e.alive){
+    if(e.dead && (e.deadT||0)<0.5){
+      ctx.globalAlpha=1-(e.deadT/0.5);
+      if(e.kind==='bug') drawBug(e); else drawPtero(e);
+      ctx.globalAlpha=1;
+    }
+    return;
+  }
+  if(e.kind==='bug') drawBug(e); else drawPtero(e);
+}
+
+// ---------- HUD ----------
+function drawHUD(){
+  ctx.save();
+  // panel
+  ctx.fillStyle='rgba(20,10,30,0.55)';
+  ctx.fillRect(10,10,300,64);
+  ctx.fillStyle='#fff'; ctx.textAlign='left'; ctx.font='bold 18px Trebuchet MS, sans-serif';
+  // eggs
+  ctx.fillText('🥚 '+eggsCollected+'/'+eggsTotal,24,38);
+  // lives (hearts)
+  ctx.fillStyle='#ff5a5a';
+  for(let i=0;i<lives;i++){ heart(150+i*26,30,9); }
+  // ability indicators
+  drawMountIndicator(p1,24,52);
+  drawMountIndicator(p2,170,52);
+  ctx.restore();
+}
+function heart(x,y,r){
+  ctx.beginPath();
+  ctx.moveTo(x,y+r*0.6);
+  ctx.bezierCurveTo(x,y, x-r, y, x-r, y+r*0.5);
+  ctx.bezierCurveTo(x-r, y+r*1.1, x, y+r*1.4, x, y+r*1.7);
+  ctx.bezierCurveTo(x, y+r*1.4, x+r, y+r*1.1, x+r, y+r*0.5);
+  ctx.bezierCurveTo(x+r, y, x, y, x, y+r*0.6);
+  ctx.fill();
+}
+function drawMountIndicator(p,x,y){
+  ctx.font='12px Trebuchet MS, sans-serif';
+  ctx.fillStyle=p.col.f;
+  const name=p.id==='p1'?'P1':'P2';
+  let txt;
+  if(p.riding){
+    const a = p.riding.kind==='sauropod'?'STOMP/DBL-JUMP/LAVA-WALK':'DASH/GLIDE';
+    txt=name+': '+p.riding.kind.toUpperCase()+' ['+a+']';
+  } else txt=name+': on foot';
+  ctx.fillText(txt,x,y);
+}
+
+// ============================================================================
+//  SCREENS
+// ============================================================================
+function drawTitle(){
+  drawBackground(0.016);
+  drawAsh(0.016);
+  // dim
+  ctx.fillStyle='rgba(20,10,30,0.35)'; ctx.fillRect(0,0,VW,VH);
+
+  ctx.textAlign='center';
+  // big title
+  ctx.fillStyle='#2a1408';
+  ctx.font='bold 84px Trebuchet MS, sans-serif';
+  ctx.fillText('DINO VALLEY',VW/2+5,140+5);
+  const tg=ctx.createLinearGradient(0,80,0,160);
+  tg.addColorStop(0,'#ffd86a'); tg.addColorStop(1,'#ff7a1c');
+  ctx.fillStyle=tg;
+  ctx.fillText('DINO VALLEY',VW/2,140);
+  ctx.strokeStyle='#5a2a08'; ctx.lineWidth=2; ctx.strokeText('DINO VALLEY',VW/2,140);
+
+  // mascot dinos
+  const t=performance.now()/1000;
+  const s1=makeDino('sauropod',VW/2-260,250); s1.animT=t; s1.facing=1;
+  const s2=makeDino('raptor',VW/2+200,300); s2.animT=t; s2.facing=-1;
+  // temporarily draw with cam 0
+  const ox=cam.x,oy=cam.y; cam.x=0; cam.y=0;
+  drawSauropod(s1); drawRaptor(s2);
+  cam.x=ox; cam.y=oy;
+
+  ctx.fillStyle='#fff'; ctx.font='18px Trebuchet MS, sans-serif';
+  ctx.fillText('Co-op prehistoric adventure — mount dinos, share their powers, cross the valley!',VW/2,200);
+
+  // controls panel
+  ctx.fillStyle='rgba(20,10,30,0.55)';
+  ctx.fillRect(VW/2-330,330,300,150);
+  ctx.fillRect(VW/2+30,330,300,150);
+  ctx.textAlign='left';
+  ctx.fillStyle='#ff9d3c'; ctx.font='bold 18px Trebuchet MS'; ctx.fillText('PLAYER 1 (orange)',VW/2-314,356);
+  ctx.fillStyle='#fff'; ctx.font='15px Trebuchet MS';
+  ctx.fillText('A / D : move',VW/2-314,382);
+  ctx.fillText('W : jump',VW/2-314,404);
+  ctx.fillText('S : mount / dismount',VW/2-314,426);
+  ctx.fillText('E : dino ability',VW/2-314,448);
+  ctx.fillStyle='#7ed957'; ctx.font='bold 18px Trebuchet MS'; ctx.fillText('PLAYER 2 (green)',VW/2+46,356);
+  ctx.fillStyle='#fff'; ctx.font='15px Trebuchet MS';
+  ctx.fillText('← / → : move',VW/2+46,382);
+  ctx.fillText('↑ : jump',VW/2+46,404);
+  ctx.fillText('↓ : mount / dismount',VW/2+46,426);
+  ctx.fillText('Right Shift : dino ability',VW/2+46,448);
+
+  ctx.textAlign='center'; ctx.fillStyle='#ffe27a';
+  ctx.font='bold 22px Trebuchet MS';
+  const blink=0.6+0.4*Math.sin(performance.now()/250);
+  ctx.globalAlpha=blink;
+  ctx.fillText('PRESS ENTER TO START',VW/2,510);
+  ctx.globalAlpha=1;
+  ctx.fillStyle='#caa'; ctx.font='12px Trebuchet MS';
+  ctx.fillText('SAUROPOD = double-jump • stomp • walk on lava-rock   |   RAPTOR = dash • glide',VW/2,532);
+}
+
+function drawEndScreen(win){
+  ctx.fillStyle=win?'rgba(20,40,20,0.7)':'rgba(40,10,10,0.7)';
+  ctx.fillRect(0,0,VW,VH);
+  ctx.textAlign='center';
+  ctx.font='bold 72px Trebuchet MS';
+  ctx.fillStyle=win?'#7ed957':'#ff5a5a';
+  ctx.fillText(win?'VALLEY REACHED!':'GAME OVER',VW/2,VH/2-40);
+  ctx.fillStyle='#fff'; ctx.font='24px Trebuchet MS';
+  ctx.fillText('Eggs collected: '+eggsCollected+' / '+eggsTotal,VW/2,VH/2+10);
+  if(win){
+    let stars = eggsCollected===eggsTotal?'★★★': eggsCollected>=eggsTotal*0.6?'★★☆':'★☆☆';
+    ctx.fillStyle='#ffd86a'; ctx.font='40px serif'; ctx.fillText(stars,VW/2,VH/2+56);
+  }
+  ctx.fillStyle='#ffe27a'; ctx.font='bold 22px Trebuchet MS';
+  const blink=0.6+0.4*Math.sin(performance.now()/250); ctx.globalAlpha=blink;
+  ctx.fillText('PRESS R TO PLAY AGAIN',VW/2,VH/2+110); ctx.globalAlpha=1;
+}
+
+// ============================================================================
+//  CAMERA + MAIN LOOP
+// ============================================================================
+function updateCamera(dt){
+  // frame both players
+  const ax=p1.riding?p1.riding.x+p1.riding.w/2:p1.x+p1.w/2;
+  const bx=p2.riding?p2.riding.x+p2.riding.w/2:p2.x+p2.w/2;
+  const ay=p1.riding?p1.riding.y:p1.y;
+  const by=p2.riding?p2.riding.y:p2.y;
+  const midx=(ax+bx)/2, midy=(ay+by)/2;
+  let tx=clamp(midx-VW/2,0,Math.max(0,levelW-VW));
+  let ty=clamp(midy-VH/2,-80,Math.max(0,levelH-VH+100));
+  cam.x=lerp(cam.x,tx,dt*5);
+  cam.y=lerp(cam.y,ty,dt*5);
+  if(cam.shake>0){ cam.shake=Math.max(0,cam.shake-dt*40); }
+}
+
+function update(dt){
+  if(state!=='PLAYING') return;
+  lavaRockActive = dinos.some(dd=>dd.kind==='sauropod' && dd.rider);
+  updatePlayer(p1,CTRL.p1,dt);
+  if(state!=='PLAYING') return;
+  updatePlayer(p2,CTRL.p2,dt);
+  // idle dinos gravity (so they sit on ground)
+  for(const d of dinos){
+    if(d.rider) continue;
+    d.animT+=dt*0.4;
+    d.vy+=GRAV*dt; d.vy=Math.min(d.vy,1100);
+    moveAxisY(d,dt);
+    d.vx=lerp(d.vx,0,dt*4);
+    d.squashX=lerp(d.squashX,1,dt*8); d.squashY=lerp(d.squashY,1,dt*8);
+  }
+  updateEnemies(dt);
+  updateTraps(dt);
+  updateParticles(dt);
+  updateCamera(dt);
+  Audio.drumTick(dt);
+}
+
+function render(dt){
+  ctx.save();
+  // screen shake
+  let sx=0,sy=0;
+  if(cam.shake>0){ sx=rand(-cam.shake,cam.shake); sy=rand(-cam.shake,cam.shake); }
+  ctx.translate(sx,sy);
+
+  drawBackground(dt);
+  drawAsh(dt);
+
+  // world
+  for(const l of lavas) drawLava(l,dt);
+  for(const pl of platforms) drawPlatform(pl);
+  for(const cp of checkpoints) drawCheckpoint(cp);
+  if(exitGate) drawExit(exitGate);
+  for(const c of collectibles){ c.animT+=dt; if(c.type==='egg') drawEgg(c); else drawFruit(c); }
+  for(const d of dinos) drawDino(d);
+  for(const e of enemies) drawEnemy(e);
+  for(const r of rockTraps){ if(r.fallen||r.armed===false){ const x=r.x-cam.x,y=r.y-cam.y;
+    ctx.fillStyle='#6e4a2e'; ctx.fillRect(x,y,r.w,r.h); ctx.fillStyle='#5e3f28'; ctx.fillRect(x+6,y+6,12,12);
+    ctx.fillStyle='#8d6644'; ctx.fillRect(x,y,r.w,5);} }
+  drawParticles();
+  // heroes on top (skip if riding handled in drawHero via ride pose; riders still drawn so they show on dino)
+  for(const p of [p1,p2]){
+    if(p.invuln>0 && Math.floor(p.invuln*20)%2===0) continue;
+    drawHero(p);
+  }
+
+  ctx.restore();
+  drawHUD();
+
+  if(muted){ ctx.fillStyle='#fff'; ctx.font='12px sans-serif'; ctx.textAlign='right'; ctx.fillText('MUTED',VW-14,20); }
+  if(paused){
+    ctx.fillStyle='rgba(0,0,0,0.5)'; ctx.fillRect(0,0,VW,VH);
+    ctx.fillStyle='#fff'; ctx.font='bold 48px Trebuchet MS'; ctx.textAlign='center';
+    ctx.fillText('PAUSED',VW/2,VH/2);
+  }
+}
+
+let last=performance.now();
+function loop(now){
+  let dt=(now-last)/1000; last=now;
+  if(dt>0.05) dt=0.05; // clamp big gaps
+  if(state==='START'){ drawTitle(); }
+  else if(state==='PLAYING'){
+    if(!paused) update(dt);
+    render(dt);
+  } else if(state==='WIN'){ render(0); drawEndScreen(true); }
+  else if(state==='OVER'){ render(0); drawEndScreen(false); }
+  clearEdges();
+  requestAnimationFrame(loop);
+}
+
+// ============================================================================
+//  GLOBAL KEYS / LIFECYCLE
+// ============================================================================
+function startGame(){
+  buildLevel();
+  resetPlayers();
+  lives=5; eggsCollected=0; particles.length=0; cam.x=0; cam.y=0; cam.shake=0;
+  // ash respawn over level
+  ashLayer=[]; for(let i=0;i<70;i++) ashLayer.push({x:Math.random()*levelW,y:Math.random()*VH,s:rand(1,3),sp:rand(8,30),dr:rand(-12,12)});
+  state='PLAYING'; paused=false;
+  Audio.init();
+}
+function handleGlobalKeys(k){
+  if(k==='m'||k==='M'){ muted=Audio.toggleMute(); }
+  if(k==='p'||k==='P'){ if(state==='PLAYING') paused=!paused; }
+  if((k==='Enter')&&(state==='START')){ Audio.init(); startGame(); }
+  if((k==='r'||k==='R')){ if(state==='WIN'||state==='OVER') startGame(); else if(state==='PLAYING'){ /* allow restart */ } }
+  if((k==='r'||k==='R')&&state==='PLAYING'){ startGame(); }
+}
+
+// pause on blur
+addEventListener('blur',()=>{ if(state==='PLAYING') paused=true; });
+
+// resize: scale canvas to fit while keeping aspect (CSS handles it; keep internal res fixed)
+function fit(){
+  const wrap=document.getElementById('wrap');
+  const scale=Math.min(window.innerWidth/VW, window.innerHeight/VH);
+  canvas.style.width=(VW*scale)+'px';
+  canvas.style.height=(VH*scale)+'px';
+}
+addEventListener('resize',fit); fit();
+
+buildLevel(); // pre-build so title mascots & dims exist
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
